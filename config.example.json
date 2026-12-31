@@ -43,7 +43,7 @@
         ]
       },
       "coalesce": {
-        "enabled": true,
+        "enabled": false,
         "max_merge_count": 4,
         "max_merge_chars": 1500,
         "separator": "\n────────\n",
@@ -73,7 +73,7 @@
         "aging_promote_s": 12.0
       },
       "coalesce": {
-        "enabled": true,
+        "enabled": false,
         "max_merge_count": 4,
         "max_merge_chars": 1500
       }

@@ -50,16 +50,16 @@ SnowLuma / NapCat (协议端)
   - 同优先级内按群号/用户号 Round-Robin 轮询（同群严格 FIFO，跨群绝不队头阻塞）；
   - 满队列遇到 `HIGH` 消息时自动淘汰一条最新 `LOW` 腾位，并给被淘汰请求合成标准 OneBot v11 失败 `echo`；
   - 交替临期提权（Aging）：先抢救临期 `HIGH`，再最多交替放行 1 条临期 `NORMAL/LOW`，既防低优饿死又绝不让整批低优堵死高优二维码。
-- **同群低优安全合批发送（Coalescing）**：
-  - 同一群队列中积压 ≥ 2 条可安全合并的 `LOW` 纯文本/回执消息时，自动借助入站群消息 LRU 缓存将 `reply` 段无损转为 `@发送者`，用分隔线拼成 1 条消息发出，大幅降低腾讯发送频次；
-  - 收到协议端响应后按原 `echo` 分别扇出回传给后端，内部合并 `echo` 绝不泄漏；
-  - **严格安全隔离**：绝不合并 `HIGH` 二维码、`NORMAL` 报错/前置提示、含图片/语音/视频/文件/CQ 码字符串、私聊或缓存查不到发送者的 `reply`，彻底杜绝 `delete_msg` 撤回误伤他人消息。
+- **可选同群低优安全合批发送（Coalescing，默认关闭）**：
+  - 默认 `coalesce.enabled=false`；仅建议对**明确不需要独立撤回**的纯结果播报通道显式开启（开启后同批多条消息共享一个真实 `message_id`，撤回该 ID 会撤回整批）；
+  - 仅合并精确无后缀的 `send_group_msg` / `send_msg(group)` 且为 `LOW` 级纯文本/at/可解析 reply 消息，自动按 OneBot 规范还原字符串 CQ 转义，并将 `reply` 借助入站缓存无损转为 `@发送者`；
+  - 仅认领本会话实际生成的内部合并 ID，绝不误吞外部合法 `echo`；绝不合并 `HIGH` 二维码、`NORMAL` 报错/前置提示、含图片/文件/CQ 码字符串、带 `_async`/`_rate_limited` 后缀或私聊消息。
 - **高可用并发加固**：
+  - 融合单次调用 `_timeout` 与通道 `max_age_s` 的绝对截止时间护栏（覆盖入队、出队、等下游写锁与写帧前最终核对，杜绝写锁背压导致过期消息发出）；
   - 双向独立异步写锁（杜绝并发写 WS 帧异常）；
-  - 单活会话抢占（支持中断卡死的慢握手，杜绝重连脑裂双活互踢）；
-  - 通道级持久化带锁节流器（跨重连保留冷却状态，防止闪断绕过限速）；
-  - 断连立即丢弃残留未发队列，防孤儿消息；
-  - 零成本内置 `GET /healthz` 实时监控接口与 Docker `HEALTHCHECK`。
+  - 先验握手后切流的单活会话切换（候选连接被上游拒绝时绝不踢掉健康旧连接与待发队列；同时支持即时中断慢握手）；
+  - 支持文本及 UTF-8 二进制 JSON 帧节流；URL 凭据/查询参数在日志与 `/healthz` 中自动脱敏；
+  - 每条通道默认面向 OneBot v11 `Universal` 单连接角色（如需分离 `API` / `Event` 连接请分端口部署）。
 
 ---
 
@@ -145,7 +145,7 @@ python proxy.py ./config.json
 | `priority.enabled` | `true` | 是否启用三级优先级调度 |
 | `priority.high_if_has_image` | `true` | 含图片消息是否自动归入 `HIGH`（保护二维码优先发出） |
 | `priority.aging_promote_s` | `12.0` | 防饥饿临期提权等待阈值（秒） |
-| `coalesce.enabled` | `true` | 是否启用同群 `LOW` 消息自动合批 |
+| `coalesce.enabled` | `false` | 是否启用同群 `LOW` 消息合批（开启后同批共享单条真实 `message_id`，需独立撤回的通道请保持 `false`） |
 | `coalesce.max_merge_count` / `max_merge_chars` | `4` / `1500` | 单次合批最大条数 / 最大字符数 |
 | `downstream_ping_interval_s` | `20.0` | 下游 WS Ping 保活间隔（若某些旧协议端不响应 Ping 可设为 `null`） |
 

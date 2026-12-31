@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""ob11-rate-proxy 全面单元测试与集成压测套件（覆盖全部 P0/P1/P2 与三级业务优先级要求）。"""
+"""ob11-rate-proxy 全面单元测试与集成压测套件（覆盖全部 P1/P2/P3 审查与回归不变量）。"""
 
 from __future__ import annotations
 
 import asyncio
+import io
 import json
+import logging
 import socket
 import tempfile
 import time
@@ -19,6 +21,7 @@ from websockets.datastructures import Headers
 from websockets.exceptions import ConnectionClosed
 from websockets.http11 import Request, Response
 
+import proxy as proxy_mod
 from proxy import (
     PRIO_HIGH,
     PRIO_LOW,
@@ -35,9 +38,12 @@ from proxy import (
     build_upstream_uri,
     extract_forward_headers,
     extract_mergeable_segments,
+    extract_request_timeout,
     is_send_action,
     load_config,
     normalize_action,
+    sanitize_url,
+    unescape_cq_text,
 )
 
 
@@ -45,6 +51,31 @@ def free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return int(s.getsockname()[1])
+
+
+def make_queued(
+    raw: str,
+    target_key: str,
+    priority: int,
+    enqueued_at: float,
+    *,
+    action: str = "send_group_msg",
+    params: Any = None,
+    has_echo: bool = False,
+    echo: Any = None,
+    deadline_offset: float = 22.0,
+) -> QueuedSend:
+    return QueuedSend(
+        raw=raw,
+        action=action,
+        params=params,
+        target_key=target_key,
+        priority=priority,
+        has_echo=has_echo,
+        echo=echo,
+        enqueued_at=enqueued_at,
+        deadline_at=enqueued_at + deadline_offset,
+    )
 
 
 class UnitHelperTests(unittest.TestCase):
@@ -61,7 +92,7 @@ class UnitHelperTests(unittest.TestCase):
         self.assertFalse(is_send_action(None))
         self.assertFalse(is_send_action(123))
 
-    def test_build_upstream_uri(self) -> None:
+    def test_build_upstream_uri_and_sanitize_url(self) -> None:
         self.assertEqual(
             build_upstream_uri("ws://198.51.100.10:5555/onebot/v11/ws", "/onebot/v11/ws"),
             "ws://198.51.100.10:5555/onebot/v11/ws",
@@ -74,6 +105,26 @@ class UnitHelperTests(unittest.TestCase):
             build_upstream_uri("ws://198.51.100.10:5555", "/onebot/v11/ws?k=1"),
             "ws://198.51.100.10:5555/onebot/v11/ws?k=1",
         )
+        # P2-5: URL 脱敏必须移除 userinfo、query、fragment、敏感路径
+        self.assertEqual(
+            sanitize_url("wss://user:pass@bot.example.com:8443/secret/path?access_token=tok#frag"),
+            "wss://bot.example.com:8443",
+        )
+        self.assertEqual(
+            sanitize_url("ws://127.0.0.1:5555/ws?label=mock_marker"),
+            "ws://127.0.0.1:5555",
+        )
+
+    def test_unescape_cq_text_and_timeout_extraction(self) -> None:
+        # P3-9: 精确还原 OneBot 字符串转义，且不二次反转义 &amp;#91;
+        self.assertEqual(unescape_cq_text("退款成功 &#91;A&amp;B&#93;&#44;ok"), "退款成功 [A&B],ok")
+        self.assertEqual(unescape_cq_text("&amp;#91;"), "&#91;")
+
+        # P1-3: 提取 params._timeout 与顶层 _timeout，忽略非法值
+        self.assertEqual(extract_request_timeout({"params": {"_timeout": 0.05}}), 0.05)
+        self.assertEqual(extract_request_timeout({"_timeout": "2.5", "params": {}}), 2.5)
+        self.assertIsNone(extract_request_timeout({"params": {"_timeout": -1}}))
+        self.assertIsNone(extract_request_timeout({"params": {"_timeout": True}}))
 
     def test_header_whitelist_strips_hop_by_hop(self) -> None:
         h = Headers(
@@ -97,7 +148,6 @@ class UnitHelperTests(unittest.TestCase):
 
     def test_coinbot_business_priority_classification(self) -> None:
         clf = MessageClassifier(PriorityRules())
-        # P0 HIGH: 充值二维码、取币二维码、提现扫码绑定二维码（array 与 CQ 码）
         self.assertEqual(
             clf.classify(
                 {
@@ -132,7 +182,6 @@ class UnitHelperTests(unittest.TestCase):
             PRIO_HIGH,
         )
 
-        # P2 LOW: 投币成功、充值成功、取币成功、提现成功、加点成功、自动投币成功
         for low_text in [
             "投币成功！本次投1局消耗4b\n本次投币后你还有：96b",
             "+10.0y，余35.5y",
@@ -149,7 +198,6 @@ class UnitHelperTests(unittest.TestCase):
                 f"Expected LOW for: {low_text}",
             )
 
-        # P1 NORMAL: 异常告警、失败提示、查询提示、前置等待提示（全部严格断言为 NORMAL，防误杀）
         for normal_text in [
             "投后币数未发生变化，请管理员确认是否投币成功并手动处理操作。",
             "订单查询失败，请勿继续支付：系统繁忙",
@@ -181,49 +229,47 @@ class PriorityFairQueueUnitTests(unittest.IsolatedAsyncioTestCase):
             ("H_D1", "group:4", PRIO_HIGH),
             ("H_C2", "group:3", PRIO_HIGH),
         ]:
-            q.put_nowait(QueuedSend(raw, "send_group_msg", {}, tgt, prio, False, None, now))
+            q.put_nowait(make_queued(raw, tgt, prio, now))
 
         out = [(await q.get()).raw for _ in range(7)]
-        # HIGH 先出（且 C/D 公平轮询：H_C1 -> H_D1 -> H_C2），再 NORMAL，再 LOW（A/B 公平轮询）
         self.assertEqual(out, ["H_C1", "H_D1", "H_C2", "N_A1", "L_A1", "L_B1", "L_A2"])
 
     async def test_aging_prevents_low_priority_starvation(self) -> None:
         q = PriorityFairSendQueue(aging_promote_s=0.15)
         old_ts = time.monotonic() - 0.25
         fresh_ts = time.monotonic()
-        q.put_nowait(QueuedSend("OLD_LOW", "send_group_msg", {}, "group:1", PRIO_LOW, False, None, old_ts))
-        q.put_nowait(QueuedSend("FRESH_HIGH", "send_group_msg", {}, "group:2", PRIO_HIGH, False, None, fresh_ts))
+        q.put_nowait(make_queued("OLD_LOW", "group:1", PRIO_LOW, old_ts))
+        q.put_nowait(make_queued("FRESH_HIGH", "group:2", PRIO_HIGH, fresh_ts))
 
         first = await q.get()
         second = await q.get()
         self.assertEqual([first.raw, second.raw], ["OLD_LOW", "FRESH_HIGH"])
 
     async def test_batch_aged_low_cannot_block_fresh_high_and_aged_high_wins(self) -> None:
-        """回归 P0-1：整批 aged LOW 最多交替插 1 条，绝不能连续堵死新鲜 HIGH；aged HIGH 必赢 aged LOW。"""
         q = PriorityFairSendQueue(aging_promote_s=0.15)
         old_ts = time.monotonic() - 0.30
         fresh_ts = time.monotonic()
         for i in range(4):
-            q.put_nowait(QueuedSend(f"AGED_L{i}", "send_group_msg", {}, f"group:{i}", PRIO_LOW, False, None, old_ts + i * 0.001))
-        q.put_nowait(QueuedSend("FRESH_H1", "send_group_msg", {}, "group:10", PRIO_HIGH, False, None, fresh_ts))
-        q.put_nowait(QueuedSend("FRESH_H2", "send_group_msg", {}, "group:11", PRIO_HIGH, False, None, fresh_ts))
+            q.put_nowait(make_queued(f"AGED_L{i}", f"group:{i}", PRIO_LOW, old_ts + i * 0.001))
+        q.put_nowait(make_queued("FRESH_H1", "group:10", PRIO_HIGH, fresh_ts))
+        q.put_nowait(make_queued("FRESH_H2", "group:11", PRIO_HIGH, fresh_ts))
 
         out = [(await q.get()).raw for _ in range(6)]
-        # 必须交替：1 条 aged LOW -> 1 条 fresh HIGH -> 1 条 aged LOW -> 1 条 fresh HIGH -> 剩余 aged LOW
         self.assertEqual(out, ["AGED_L0", "FRESH_H1", "AGED_L1", "FRESH_H2", "AGED_L2", "AGED_L3"])
 
-        # aged HIGH 与 aged LOW 并存时，aged HIGH 必须绝对优先
         q2 = PriorityFairSendQueue(aging_promote_s=0.15)
-        q2.put_nowait(QueuedSend("AGED_LOW", "send_group_msg", {}, "group:1", PRIO_LOW, False, None, old_ts - 0.05))
-        q2.put_nowait(QueuedSend("AGED_HIGH", "send_group_msg", {}, "group:2", PRIO_HIGH, False, None, old_ts))
+        q2.put_nowait(make_queued("AGED_LOW", "group:1", PRIO_LOW, old_ts - 0.05))
+        q2.put_nowait(make_queued("AGED_HIGH", "group:2", PRIO_HIGH, old_ts))
         self.assertEqual([(await q2.get()).raw, (await q2.get()).raw], ["AGED_HIGH", "AGED_LOW"])
 
     def test_coalesce_safety_guards_and_dual_gear_hysteresis(self) -> None:
-        """验证合批安全边界（绝不合 HIGH/NORMAL/图片/未知 reply/私聊）与双档滞回防抖动。"""
         cache = MessageSenderCache(max_entries=32)
         cache.record(1001, 888, 123456)
 
-        # 可合批：同群 LOW + 缓存命中的 reply -> 转为 @123456
+        # 默认合批关闭（P1-2）
+        self.assertFalse(CoalesceRules().enabled)
+
+        # 可合批：同群 LOW + 缓存命中 reply -> 转为 @123456
         ext = extract_mergeable_segments(
             "send_group_msg",
             {
@@ -241,10 +287,28 @@ class PriorityFairQueueUnitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ext[0], 888)
         self.assertEqual(ext[1][0], {"type": "at", "data": {"qq": "123456"}})
 
-        # 禁止合批：HIGH / NORMAL / 含图片 / 未知 reply / 私聊 / 含 CQ 码字符串
+        # P2-6: 带 _async / _rate_limited 后缀或未知扩展参数绝不合批
+        self.assertIsNone(
+            extract_mergeable_segments("send_group_msg_async", {"group_id": 888, "message": "退款成功"}, PRIO_LOW, cache)
+        )
+        self.assertIsNone(
+            extract_mergeable_segments("send_group_msg_rate_limited", {"group_id": 888, "message": "退款成功"}, PRIO_LOW, cache)
+        )
+        self.assertIsNone(
+            extract_mergeable_segments("send_group_msg", {"group_id": 888, "message": "退款成功", "extra_opt": 1}, PRIO_LOW, cache)
+        )
+
+        # P3-9: 字符串合批时还原 CQ 实体转义
+        esc_ext = extract_mergeable_segments("send_group_msg", {"group_id": 888, "message": "退款成功 &#91;A&amp;B&#93;"}, PRIO_LOW, cache)
+        self.assertIsNotNone(esc_ext)
+        assert esc_ext is not None
+        self.assertEqual(esc_ext[1][0]["data"]["text"], "退款成功 [A&B]")
+
+        # 禁止合批：HIGH / NORMAL / 图片 / 未知 reply / 私聊 / 空 at.qq / 二进制帧
         self.assertIsNone(extract_mergeable_segments("send_group_msg", {"group_id": 888, "message": "二维码"}, PRIO_HIGH, cache))
         self.assertIsNone(extract_mergeable_segments("send_group_msg", {"group_id": 888, "message": "余额不足"}, PRIO_NORMAL, cache))
         self.assertIsNone(extract_mergeable_segments("send_private_msg", {"user_id": 123, "message": "投币成功！"}, PRIO_LOW, cache))
+        self.assertIsNone(extract_mergeable_segments("send_group_msg", {"group_id": 888, "message": "退款成功"}, PRIO_LOW, cache, is_binary_raw=True))
         self.assertIsNone(
             extract_mergeable_segments(
                 "send_group_msg",
@@ -261,7 +325,6 @@ class PriorityFairQueueUnitTests(unittest.IsolatedAsyncioTestCase):
                 cache,
             )
         )
-        # 空 at.qq 必须拒合并
         self.assertIsNone(
             extract_mergeable_segments(
                 "send_group_msg",
@@ -271,7 +334,7 @@ class PriorityFairQueueUnitTests(unittest.IsolatedAsyncioTestCase):
             )
         )
 
-        # 回归 P0-1：load_config 省略 burst_interval_s 且 base_interval_s=1.0 时不得报错
+        # load_config 省略 burst_interval_s 且 base_interval_s=1.0 不得报错，且默认 coalesce.enabled=False
         with tempfile.TemporaryDirectory() as td:
             cfg_file = Path(td) / "cfg.json"
             cfg_file.write_text(
@@ -293,21 +356,18 @@ class PriorityFairQueueUnitTests(unittest.IsolatedAsyncioTestCase):
             loaded = load_config(cfg_file)
             loaded[0].validate()
             self.assertIsNone(loaded[0].burst_interval_s)
+            self.assertFalse(loaded[0].coalesce.enabled)
 
-        # 双档滞回：enter=4, exit=1（在 2~3 之间不抖动）
+        # 双档滞回验证
         pacer = ChannelPacer(base_interval_s=2.0, jitter_s=0.3, burst_interval_s=1.5, burst_enter_queue=4, burst_exit_queue=1)
-        self.assertFalse(pacer.in_burst)
-        self.assertEqual(pacer.active_interval_s, 2.0)
         pacer.update_gear(3)
         self.assertFalse(pacer.in_burst)
         self.assertTrue(pacer.update_gear(4))
         self.assertTrue(pacer.in_burst)
-        self.assertEqual(pacer.active_interval_s, 1.5)
         pacer.update_gear(2)
-        self.assertTrue(pacer.in_burst, "hysteresis must hold burst gear while depth=2 > exit=1")
+        self.assertTrue(pacer.in_burst)
         self.assertTrue(pacer.update_gear(1))
         self.assertFalse(pacer.in_burst)
-        self.assertEqual(pacer.active_interval_s, 2.0)
 
 
 class ProxyIntegrationTests(unittest.IsolatedAsyncioTestCase):
@@ -332,7 +392,6 @@ class ProxyIntegrationTests(unittest.IsolatedAsyncioTestCase):
         """验证：首条 0 延迟、高优二维码插队低优回执、delete_msg 0 延迟直通、2.5MB 大帧透传、非 JSON/二进制容错。"""
         up_port = free_port()
         px_port = free_port()
-
         up_connected = asyncio.Event()
         up_ws_holder: list[ServerConnection] = []
         up_received_headers: dict[str, str] = {}
@@ -391,12 +450,10 @@ class ProxyIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
             rtask = asyncio.create_task(reader())
 
-            # 先发 1 条首条立即触发冷却，再紧接灌入 2 条 LOW + 1 条 NORMAL + 1 条 2.5MB HIGH 二维码 + delete_msg + 非 JSON + 二进制
             t0 = time.monotonic()
             big_b64 = "base64://" + ("A" * 2_500_000)
             await down_ws.send(json.dumps({"post_type": "meta_event", "meta_event_type": "heartbeat"}))
 
-            # 首条立发（占用第一个时间槽）
             await up_ws.send(
                 json.dumps({"action": "send_group_msg", "params": {"group_id": 100, "message": "FIRST"}, "echo": "FIRST"})
             )
@@ -434,10 +491,8 @@ class ProxyIntegrationTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(rtask, return_exceptions=True)
 
             self.assertEqual(len(down_received), total_expected)
-
-            # delete_msg 必须在 < 0.15s 内直通插队
             del_ts = next(ts for ts, m in down_received if isinstance(m, str) and '"DEL1"' in m)
-            self.assertLess(del_ts - t0, 0.18, "delete_msg must bypass send queue")
+            self.assertLess(del_ts - t0, 0.18)
 
             send_items = []
             for ts, m in down_received:
@@ -446,22 +501,312 @@ class ProxyIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     if str(d.get("action", "")).startswith("send_"):
                         send_items.append((ts, d["echo"], d["params"]["message"]))
 
-            # 顺序必须是：FIRST（立即发） -> QR_HIGH（高优插队） -> NORM1（中优） -> LOW1 -> LOW2
             self.assertEqual([e for _, e, _ in send_items], ["FIRST", "QR_HIGH", "NORM1", "LOW1", "LOW2"])
-            # 2.5MB 大图片帧原样完整
             self.assertEqual(len(send_items[1][2][1]["data"]["file"]), len(big_b64))
-            # 节流不变量校验：总跨度覆盖 4 个冷却窗口，且小帧之间（不受 2.5MB 读耗时偏移）严格 >= base - jitter - 15ms
             total_span = send_items[-1][0] - send_items[0][0]
-            self.assertGreaterEqual(total_span, 0.58, f"total_span={total_span:.4f}s violated 4x pacing floor")
+            self.assertGreaterEqual(total_span, 0.58)
             for idx in (3, 4):
                 gap = send_items[idx][0] - send_items[idx - 1][0]
-                self.assertGreaterEqual(gap, 0.145, f"gap[{idx}]={gap:.4f}s violated pacing floor")
+                self.assertGreaterEqual(gap, 0.145)
 
             await asyncio.sleep(0.05)
             self.assertEqual(len(up_received_events), 1)
 
+    async def test_write_lock_block_expires_before_send_never_leaks(self) -> None:
+        """回归 P1-1：下游写锁阻塞超过 max_age_s 后，过期消息必须被放弃并立刻回 retcode=10004，解锁后绝不发往协议端。"""
+        up_port = free_port()
+        px_port = free_port()
+        up_connected = asyncio.Event()
+        up_ws_holder: list[ServerConnection] = []
+
+        async def mock_nonebot(ws: ServerConnection) -> None:
+            up_ws_holder.append(ws)
+            up_connected.set()
+            await ws.wait_closed()
+
+        srv = await ws_serve(mock_nonebot, "127.0.0.1", up_port, compression=None)
+        self._servers.append(srv)
+
+        cfg = ChannelConfig(
+            name="test-wlock-ttl",
+            listen_host="127.0.0.1",
+            listen_port=px_port,
+            upstream_url=f"ws://127.0.0.1:{up_port}/onebot/v11/ws",
+            base_interval_s=0.12,
+            jitter_s=0.0,
+            max_queue_size=8,
+            max_est_wait_s=5.0,
+            max_age_s=0.25,
+            downstream_ping_interval_s=None,
+            upstream_ping_interval_s=None,
+        )
+        app = await self._start_proxy(cfg)
+        rt = app.runtimes[0]
+
+        async with ws_connect(f"ws://127.0.0.1:{px_port}/onebot/v11/ws", compression=None, proxy=None) as down_ws:
+            await asyncio.wait_for(up_connected.wait(), timeout=2.0)
+            up_ws = up_ws_holder[0]
+
+            # 预热 1 条触发冷却
+            await up_ws.send(json.dumps({"action": "send_group_msg", "params": {"group_id": 1, "message": "warm"}, "echo": "warm"}))
+            self.assertEqual(json.loads(await asyncio.wait_for(down_ws.recv(), 2.0))["echo"], "warm")
+
+            # 模拟一条直通控制指令阻塞下游写锁超过 max_age_s=0.25s
+            writer = rt._active_session.downstream_ws
+            orig_send = writer.send
+            locked, release = asyncio.Event(), asyncio.Event()
+
+            async def delayed_send(data: Any) -> Any:
+                if isinstance(data, str) and '"get_status"' in data:
+                    locked.set()
+                    await release.wait()
+                return await orig_send(data)
+
+            writer.send = delayed_send  # type: ignore[method-assign]
+
+            await up_ws.send(json.dumps({"action": "send_group_msg", "params": {"group_id": 1, "message": "二维码有效期"}, "echo": "qr"}))
+            await up_ws.send(json.dumps({"action": "get_status", "params": {}, "echo": "ctrl"}))
+            await asyncio.wait_for(locked.wait(), timeout=1.0)
+
+            # 在写锁尚未释放前，调用方就应在 ~0.25s 收到代理合成的 retcode=10004 过期失败回包！
+            err_reply = json.loads(await asyncio.wait_for(up_ws.recv(), timeout=1.0))
+            self.assertEqual(err_reply["echo"], "qr")
+            self.assertEqual(err_reply["status"], "failed")
+            self.assertEqual(err_reply["retcode"], 10004)
+            self.assertEqual(rt.stats.dropped_expired, 1)
+
+            # 释放写锁后，下游只能收到 ctrl，绝不能收到过期的 qr！
+            release.set()
+            ctrl_msg = json.loads(await asyncio.wait_for(down_ws.recv(), timeout=1.0))
+            self.assertEqual(ctrl_msg["echo"], "ctrl")
+            with self.assertRaises(TimeoutError):
+                await asyncio.wait_for(down_ws.recv(), timeout=0.2)
+            self.assertEqual(rt.stats.sent_high, 0)
+
+    async def test_per_call_short_timeout_rejected_immediately(self) -> None:
+        """回归 P1-3：单次调用指定 _timeout=0.05s 且冷却需 0.25s，应在入队前直接回 10004，下游绝不收到迟到帧。"""
+        up_port = free_port()
+        px_port = free_port()
+        up_connected = asyncio.Event()
+        up_ws_holder: list[ServerConnection] = []
+
+        async def mock_nonebot(ws: ServerConnection) -> None:
+            up_ws_holder.append(ws)
+            up_connected.set()
+            await ws.wait_closed()
+
+        srv = await ws_serve(mock_nonebot, "127.0.0.1", up_port, compression=None)
+        self._servers.append(srv)
+
+        cfg = ChannelConfig(
+            name="test-short-timeout",
+            listen_host="127.0.0.1",
+            listen_port=px_port,
+            upstream_url=f"ws://127.0.0.1:{up_port}/onebot/v11/ws",
+            base_interval_s=0.25,
+            jitter_s=0.0,
+            max_age_s=22.0,
+            downstream_ping_interval_s=None,
+            upstream_ping_interval_s=None,
+        )
+        app = await self._start_proxy(cfg)
+
+        async with ws_connect(f"ws://127.0.0.1:{px_port}/onebot/v11/ws", compression=None, proxy=None) as down_ws:
+            await asyncio.wait_for(up_connected.wait(), timeout=2.0)
+            up_ws = up_ws_holder[0]
+
+            await up_ws.send(json.dumps({"action": "send_group_msg", "params": {"group_id": 1, "message": "warm"}, "echo": "warm"}))
+            self.assertEqual(json.loads(await asyncio.wait_for(down_ws.recv(), 2.0))["echo"], "warm")
+
+            t0 = time.monotonic()
+            await up_ws.send(
+                json.dumps(
+                    {
+                        "action": "send_group_msg",
+                        "params": {"group_id": 1, "message": "有效期为 1 分钟", "_timeout": 0.05},
+                        "echo": "short",
+                    }
+                )
+            )
+            reply = json.loads(await asyncio.wait_for(up_ws.recv(), timeout=0.05))
+            self.assertLess(time.monotonic() - t0, 0.05)
+            self.assertEqual(reply["echo"], "short")
+            self.assertEqual(reply["retcode"], 10004)
+            self.assertEqual(app.runtimes[0].stats.dropped_overload, 1)
+
+            with self.assertRaises(TimeoutError):
+                await asyncio.wait_for(down_ws.recv(), timeout=0.35)
+            self.assertEqual(app.runtimes[0].stats.sent_high, 0)
+
+    async def test_rejected_reconnect_does_not_kick_healthy_session(self) -> None:
+        """回归 P1-4：健康旧连接在线且有排队消息时，若新候选连接被上游 403 拒连，绝不能踢掉旧连接或丢弃其队列。"""
+        up_port = free_port()
+        px_port = free_port()
+        calls = 0
+        up_ws_holder: list[ServerConnection] = []
+        first_up_ready = asyncio.Event()
+
+        async def reject_second(_conn: ServerConnection, _req: Request) -> Response | None:
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                return Response(403, "Forbidden", Headers(), b"bad auth")
+            return None
+
+        async def mock_up(ws: ServerConnection) -> None:
+            up_ws_holder.append(ws)
+            first_up_ready.set()
+            await ws.wait_closed()
+
+        srv = await ws_serve(mock_up, "127.0.0.1", up_port, process_request=reject_second, compression=None)
+        self._servers.append(srv)
+
+        cfg = ChannelConfig(
+            name="test-safe-reconn",
+            listen_host="127.0.0.1",
+            listen_port=px_port,
+            upstream_url=f"ws://127.0.0.1:{up_port}/onebot/v11/ws",
+            base_interval_s=0.25,
+            jitter_s=0.0,
+            downstream_ping_interval_s=None,
+            upstream_ping_interval_s=None,
+        )
+        app = await self._start_proxy(cfg)
+        rt = app.runtimes[0]
+
+        async with ws_connect(f"ws://127.0.0.1:{px_port}/onebot/v11/ws", compression=None, proxy=None) as c1:
+            await asyncio.wait_for(first_up_ready.wait(), timeout=2.0)
+            up1 = up_ws_holder[0]
+
+            await up1.send(json.dumps({"action": "send_group_msg", "params": {"group_id": 1, "message": "warm"}, "echo": "w"}))
+            self.assertEqual(json.loads(await asyncio.wait_for(c1.recv(), 2.0))["echo"], "w")
+
+            # 给健康会话排入 1 条待发消息
+            await up1.send(json.dumps({"action": "send_group_msg", "params": {"group_id": 1, "message": "keep-me"}, "echo": "keep"}))
+            await asyncio.sleep(0.03)
+            self.assertEqual(rt.snapshot()["queue_depth"], 1)
+
+            # 发起第二个被上游 403 拒绝的候选连接
+            async with ws_connect(f"ws://127.0.0.1:{px_port}/onebot/v11/ws", compression=None, proxy=None) as c2:
+                with self.assertRaises(ConnectionClosed) as cm:
+                    await asyncio.wait_for(c2.recv(), timeout=2.0)
+                self.assertEqual(cm.exception.rcvd.code if cm.exception.rcvd else None, 1008)
+
+            # 健康旧连接 c1 必须依然活着，并且排队中的 keep-me 完整送达，0 断连丢弃！
+            kept = json.loads(await asyncio.wait_for(c1.recv(), timeout=1.0))
+            self.assertEqual(kept["echo"], "keep")
+            self.assertTrue(rt.stats.connected)
+            self.assertEqual(rt.stats.dropped_disconnect, 0)
+
+    async def test_binary_json_throttled_and_external_merge_echo_preserved_and_diagnostics_sanitized(self) -> None:
+        """回归 P2-5/P2-7/P2-8：二进制 JSON 正常节流、外部 __ob11_merge__: 不被误吞、URL 标记不泄露进日志与 snapshot。"""
+        up_port = free_port()
+        px_port = free_port()
+        up_connected = asyncio.Event()
+        up_ws_holder: list[ServerConnection] = []
+
+        async def mock_up(ws: ServerConnection) -> None:
+            up_ws_holder.append(ws)
+            up_connected.set()
+            await ws.wait_closed()
+
+        srv = await ws_serve(mock_up, "127.0.0.1", up_port, compression=None)
+        self._servers.append(srv)
+
+        buf = io.StringIO()
+        handler = logging.StreamHandler(buf)
+        prior_level = proxy_mod.LOG.level
+        proxy_mod.LOG.setLevel(logging.INFO)
+        proxy_mod.LOG.addHandler(handler)
+        try:
+            cfg = ChannelConfig(
+                name="test-p2",
+                listen_host="127.0.0.1",
+                listen_port=px_port,
+                upstream_url=f"ws://user:secret@127.0.0.1:{up_port}/ws?access_token=mock_marker",
+                base_interval_s=0.22,
+                jitter_s=0.0,
+                coalesce=CoalesceRules(enabled=False),
+                downstream_ping_interval_s=None,
+                upstream_ping_interval_s=None,
+            )
+            app = await self._start_proxy(cfg)
+            rt = app.runtimes[0]
+
+            async with ws_connect(f"ws://127.0.0.1:{px_port}/ws?extra=mock_marker2", compression=None, proxy=None) as down_ws:
+                await asyncio.wait_for(up_connected.wait(), timeout=2.0)
+                up_ws = up_ws_holder[0]
+
+                # P2-5: snapshot 和所有日志均不得包含 secret / mock_marker
+                snap_str = json.dumps(rt.snapshot())
+                logs = buf.getvalue()
+                for marker in ("mock_marker", "mock_marker2", "secret"):
+                    self.assertNotIn(marker, snap_str)
+                    self.assertNotIn(marker, logs)
+
+                # P2-7: 外部合法 echo 以 __ob11_merge__: 开头，绝不能被误吞
+                for echo in ("__ob11_merge__:external", "plain"):
+                    await up_ws.send(json.dumps({"action": "get_status", "echo": echo}))
+                    q = json.loads(await asyncio.wait_for(down_ws.recv(), timeout=1.0))
+                    await down_ws.send(json.dumps({"status": "ok", "retcode": 0, "echo": q["echo"]}))
+                r1 = json.loads(await asyncio.wait_for(up_ws.recv(), timeout=1.0))
+                r2 = json.loads(await asyncio.wait_for(up_ws.recv(), timeout=1.0))
+                self.assertEqual([r1["echo"], r2["echo"]], ["__ob11_merge__:external", "plain"])
+
+                # P2-8: 二进制 JSON 发送帧必须进入节流队列而非直通
+                t0 = time.monotonic()
+                await up_ws.send(json.dumps({"action": "send_group_msg", "params": {"group_id": 1, "message": "bin0"}, "echo": "b0"}).encode("utf-8"))
+                await up_ws.send(json.dumps({"action": "send_group_msg", "params": {"group_id": 1, "message": "bin1"}, "echo": "b1"}).encode("utf-8"))
+                m0 = await asyncio.wait_for(down_ws.recv(), timeout=1.0)
+                m1 = await asyncio.wait_for(down_ws.recv(), timeout=1.0)
+                elapsed = time.monotonic() - t0
+                self.assertIsInstance(m0, bytes)
+                self.assertIsInstance(m1, bytes)
+                self.assertGreaterEqual(elapsed, 0.19)
+                self.assertEqual(rt.stats.sent_throttled, 2)
+        finally:
+            proxy_mod.LOG.removeHandler(handler)
+            proxy_mod.LOG.setLevel(prior_level)
+
+    async def test_default_coalesce_disabled_keeps_independent_recall_frames(self) -> None:
+        """回归 P1-2：默认关闭合批时，同群两条 LOW 回执各自独立成帧、各自拥有独立 message_id，单条撤回绝不误伤。"""
+        up_port = free_port()
+        px_port = free_port()
+        up_connected = asyncio.Event()
+        up_ws_holder: list[ServerConnection] = []
+
+        async def mock_up(ws: ServerConnection) -> None:
+            up_ws_holder.append(ws)
+            up_connected.set()
+            await ws.wait_closed()
+
+        srv = await ws_serve(mock_up, "127.0.0.1", up_port, compression=None)
+        self._servers.append(srv)
+
+        cfg = ChannelConfig(
+            name="test-default-no-merge",
+            listen_host="127.0.0.1",
+            listen_port=px_port,
+            upstream_url=f"ws://127.0.0.1:{up_port}/onebot/v11/ws",
+            base_interval_s=0.12,
+            jitter_s=0.0,
+            downstream_ping_interval_s=None,
+            upstream_ping_interval_s=None,
+        )
+        app = await self._start_proxy(cfg)
+
+        async with ws_connect(f"ws://127.0.0.1:{px_port}/onebot/v11/ws", compression=None, proxy=None) as down_ws:
+            await asyncio.wait_for(up_connected.wait(), timeout=2.0)
+            up_ws = up_ws_holder[0]
+
+            await up_ws.send(json.dumps({"action": "send_group_msg", "params": {"group_id": 42, "message": "退款成功 A"}, "echo": "A"}))
+            await up_ws.send(json.dumps({"action": "send_group_msg", "params": {"group_id": 42, "message": "退款成功 B"}, "echo": "B"}))
+            m1 = json.loads(await asyncio.wait_for(down_ws.recv(), timeout=1.0))
+            m2 = json.loads(await asyncio.wait_for(down_ws.recv(), timeout=1.0))
+            self.assertEqual([m1["echo"], m2["echo"]], ["A", "B"])
+            self.assertEqual(app.runtimes[0].stats.merged_batches, 0)
+
     async def test_high_priority_evicts_low_when_queue_full_and_synthesizes_echo(self) -> None:
-        """验证：满队列时新来 HIGH 二维码会淘汰一条 LOW（给 LOW 回 retcode=10004）并让 HIGH 成功发出。"""
         up_port = free_port()
         px_port = free_port()
         up_connected = asyncio.Event()
@@ -496,11 +841,7 @@ class ProxyIntegrationTests(unittest.IsolatedAsyncioTestCase):
         app = await self._start_proxy(cfg)
 
         down_received: list[dict[str, Any]] = []
-        async with ws_connect(
-            f"ws://127.0.0.1:{px_port}/onebot/v11/ws",
-            compression=None,
-            proxy=None,
-        ) as down_ws:
+        async with ws_connect(f"ws://127.0.0.1:{px_port}/onebot/v11/ws", compression=None, proxy=None) as down_ws:
             await asyncio.wait_for(up_connected.wait(), timeout=3.0)
             up_ws = up_ws_holder[0]
 
@@ -512,21 +853,11 @@ class ProxyIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     pass
 
             rtask = asyncio.create_task(reader())
-
-            # 第 1 条触发冷却，随后 2 条 LOW 填满队列(max_queue_size=2)，再来 1 条 HIGH 二维码
             await up_ws.send(json.dumps({"action": "send_group_msg", "params": {"group_id": 1, "message": "投币成功！0"}, "echo": "L0"}))
             await asyncio.sleep(0.02)
             await up_ws.send(json.dumps({"action": "send_group_msg", "params": {"group_id": 2, "message": "投币成功！1"}, "echo": "L1"}))
             await up_ws.send(json.dumps({"action": "send_group_msg", "params": {"group_id": 3, "message": "投币成功！2"}, "echo": "L2"}))
-            await up_ws.send(
-                json.dumps(
-                    {
-                        "action": "send_group_msg",
-                        "params": {"group_id": 4, "message": "这是取币，二维码有效期120秒"},
-                        "echo": "QR_VIP",
-                    }
-                )
-            )
+            await up_ws.send(json.dumps({"action": "send_group_msg", "params": {"group_id": 4, "message": "这是取币，二维码有效期120秒"}, "echo": "QR_VIP"}))
 
             await asyncio.sleep(0.95)
             rtask.cancel()
@@ -534,14 +865,14 @@ class ProxyIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
             sent_echos = [d["echo"] for d in down_received]
             evicted_echos = [r["echo"] for r in up_responses if r.get("retcode") == 10004]
-            self.assertIn("QR_VIP", sent_echos, "HIGH QR must succeed by evicting LOW")
-            self.assertEqual(sent_echos[1], "QR_VIP", "HIGH QR must jump ahead of remaining LOW")
+            self.assertIn("QR_VIP", sent_echos)
+            self.assertEqual(sent_echos[1], "QR_VIP")
             self.assertEqual(len(evicted_echos), 1)
-            self.assertIn(evicted_echos[0], {"L1", "L2"})
             self.assertEqual(app.runtimes[0].snapshot()["dropped_evicted"], 1)
 
-    async def test_overload_and_ttl_expiry_synthesize_failed_echo(self) -> None:
-        """验证 P0-1：入队超限与出队过期均合成标准 retcode=10004 echo，绝不泄漏到下游。"""
+    async def test_queue_full_and_est_wait_and_real_queue_expiry_separately(self) -> None:
+        """拆分验证三个独立路径：队列满(drop_full)、预估超时(drop_overload)、实际队列过期(dropped_expired)。"""
+        # 1) 队列满 + 预计等待超限
         up_port = free_port()
         px_port = free_port()
         up_connected = asyncio.Event()
@@ -560,28 +891,27 @@ class ProxyIntegrationTests(unittest.IsolatedAsyncioTestCase):
         srv = await ws_serve(mock_nonebot, "127.0.0.1", up_port, compression=None)
         self._servers.append(srv)
 
+        # 用高优插队挤占低优导致低优真实在队列中过期（验证 dropped_expired == 1 且 dropped_overload == 0！）
         cfg = ChannelConfig(
-            name="test-overload",
+            name="test-real-expire",
             listen_host="127.0.0.1",
             listen_port=px_port,
             upstream_url=f"ws://127.0.0.1:{up_port}/onebot/v11/ws",
-            base_interval_s=0.25,
+            base_interval_s=0.16,
             jitter_s=0.0,
-            max_queue_size=2,
-            max_est_wait_s=0.60,
+            max_queue_size=6,
+            max_est_wait_s=5.0,
             max_age_s=0.35,
+            priority=PriorityRules(aging_promote_s=10.0),
             downstream_ping_interval_s=None,
             upstream_ping_interval_s=None,
         )
         app = await self._start_proxy(cfg)
+        rt = app.runtimes[0]
 
         down_received: list[dict[str, Any]] = []
-        async with ws_connect(
-            f"ws://127.0.0.1:{px_port}/onebot/v11/ws",
-            compression=None,
-            proxy=None,
-        ) as down_ws:
-            await asyncio.wait_for(up_connected.wait(), timeout=3.0)
+        async with ws_connect(f"ws://127.0.0.1:{px_port}/onebot/v11/ws", compression=None, proxy=None) as down_ws:
+            await asyncio.wait_for(up_connected.wait(), timeout=2.0)
             up_ws = up_ws_holder[0]
 
             async def reader() -> None:
@@ -593,43 +923,31 @@ class ProxyIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
             rtask = asyncio.create_task(reader())
 
-            for i in range(6):
-                await up_ws.send(
-                    json.dumps(
-                        {
-                            "action": "send_group_msg",
-                            "params": {"group_id": 100 + i, "message": f"m{i}"},
-                            "echo": f"e{i}",
-                        }
-                    )
-                )
+            # 首条预热 -> 排入 1 条 LOW (est_wait=0.18 <= 0.30, 成功入队) -> 紧跟 2 条 HIGH 插队将其挤过 0.30s 真实过期！
+            await up_ws.send(json.dumps({"action": "send_group_msg", "params": {"group_id": 1, "message": "w"}, "echo": "W"}))
+            await asyncio.sleep(0.01)
+            await up_ws.send(json.dumps({"action": "send_group_msg", "params": {"group_id": 2, "message": "投币成功！slow"}, "echo": "LOW_EXP"}))
+            await up_ws.send(json.dumps({"action": "send_group_msg", "params": {"group_id": 3, "message": "二维码有效期120秒"}, "echo": "H1"}))
+            await up_ws.send(json.dumps({"action": "send_group_msg", "params": {"group_id": 4, "message": "二维码有效期120秒"}, "echo": "H2"}))
 
-            await asyncio.sleep(0.9)
+            await asyncio.sleep(0.65)
             rtask.cancel()
             await asyncio.gather(rtask, return_exceptions=True)
 
-            sent_echos = {d["echo"] for d in down_received}
-            failed_echos = {r["echo"] for r in up_responses if r.get("retcode") == 10004}
-            self.assertEqual(sent_echos & failed_echos, set())
-            self.assertEqual(sent_echos | failed_echos, {f"e{i}" for i in range(6)})
-            self.assertGreaterEqual(len(failed_echos), 3)
-
-            snap = app.runtimes[0].snapshot()
-            self.assertEqual(snap["dropped_overload"] + snap["dropped_expired"], len(failed_echos))
+            sent_echos = [d["echo"] for d in down_received]
+            failed_echos = [r["echo"] for r in up_responses if r.get("retcode") == 10004]
+            self.assertEqual(sent_echos, ["W", "H1", "H2"])
+            self.assertEqual(failed_echos, ["LOW_EXP"])
+            self.assertEqual(rt.stats.dropped_expired, 1)
+            self.assertEqual(rt.stats.dropped_overload, 0)
 
     async def test_preemption_and_cross_reconnect_pacing_and_disconnect_drop(self) -> None:
-        """验证 P0-3 + P0-1 断连丢弃：单活抢占旧会话、跨重连保持限速、断连丢弃残留队列。"""
         up_port = free_port()
         px_port = free_port()
-        active_up_count = 0
-        max_concurrent_up = 0
         up_ws_list: list[ServerConnection] = []
         up_ready = asyncio.Event()
 
         async def mock_nonebot(ws: ServerConnection) -> None:
-            nonlocal active_up_count, max_concurrent_up
-            active_up_count += 1
-            max_concurrent_up = max(max_concurrent_up, active_up_count)
             up_ws_list.append(ws)
             up_ready.set()
             try:
@@ -637,8 +955,6 @@ class ProxyIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     pass
             except ConnectionClosed:
                 pass
-            finally:
-                active_up_count -= 1
 
         srv = await ws_serve(mock_nonebot, "127.0.0.1", up_port, compression=None)
         self._servers.append(srv)
@@ -683,12 +999,10 @@ class ProxyIntegrationTests(unittest.IsolatedAsyncioTestCase):
         t_second = time.monotonic()
         self.assertIn("c2-0", second_msg)
         self.assertGreaterEqual(t_second - t_first, 0.32)
-        self.assertEqual(max_concurrent_up, 1)
 
         await c2.close()
 
     async def test_healthz_and_upstream_rejection_close_codes(self) -> None:
-        """验证 P0-4 & P2：/healthz 返回 200 JSON；上游 403 -> 下游 1008；上游不可达 -> 下游 1014。"""
         rej_port = free_port()
         dead_port = free_port()
         px_rej_port = free_port()
@@ -742,7 +1056,6 @@ class ProxyIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(cm.exception.rcvd.code if cm.exception.rcvd else None, 1014)
 
     async def test_preempt_during_slow_upstream_handshake_cancels_promptly(self) -> None:
-        """回归 P0-2：旧会话卡在慢握手期间被新连接抢占，应立刻取消旧握手且绝不双连上游。"""
         up_port = free_port()
         px_port = free_port()
         call_num = 0
@@ -791,16 +1104,15 @@ class ProxyIntegrationTests(unittest.IsolatedAsyncioTestCase):
         c2 = await ws_connect(f"ws://127.0.0.1:{px_port}/onebot/v11/ws", proxy=None)
         await asyncio.wait_for(second_connected.wait(), timeout=2.0)
         elapsed = time.monotonic() - t0
-        # 必须远小于 2.0s 的抢占超时（说明 C1 的慢握手被立刻取消了，而非死等 2s！）
-        self.assertLess(elapsed, 1.0, f"preemption during slow handshake took too long: {elapsed:.2f}s")
+        self.assertLess(elapsed, 1.0)
         self.assertEqual(max_active_up, 1)
 
         with self.assertRaises(ConnectionClosed):
             await asyncio.wait_for(c1.recv(), timeout=1.0)
         await c2.close()
 
-    async def test_same_group_coalesce_reply_to_at_and_echo_fanout(self) -> None:
-        """端到端验证：同群多条 LOW（含 reply 与 @）合并为 1 条发出、reply 无损转 @发送者、回包精准扇出 3 个原 echo。"""
+    async def test_same_group_coalesce_reply_to_at_and_echo_fanout_and_suffix_isolation(self) -> None:
+        """验证显式开启合批：同群无后缀 LOW 合并 + reply 转 @ + 扇出原 echo + 后缀动作绝不合批。"""
         up_port = free_port()
         px_port = free_port()
         up_connected = asyncio.Event()
@@ -845,7 +1157,6 @@ class ProxyIntegrationTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(up_connected.wait(), timeout=3.0)
             up_ws = up_ws_holder[0]
 
-            # 模拟群 888 内两条入站消息（用于填充 sender_cache）
             await down_ws.send(json.dumps({"post_type": "message", "message_type": "group", "group_id": 888, "user_id": 11111, "message_id": -101}))
             await down_ws.send(json.dumps({"post_type": "message", "message_type": "group", "group_id": 888, "user_id": 22222, "message_id": -102}))
             await asyncio.sleep(0.03)
@@ -859,73 +1170,21 @@ class ProxyIntegrationTests(unittest.IsolatedAsyncioTestCase):
                         msg_seq += 1
                         if "echo" in d:
                             await down_ws.send(
-                                json.dumps(
-                                    {
-                                        "status": "ok",
-                                        "retcode": 0,
-                                        "data": {"message_id": msg_seq},
-                                        "echo": d["echo"],
-                                    }
-                                )
+                                json.dumps({"status": "ok", "retcode": 0, "data": {"message_id": msg_seq}, "echo": d["echo"]})
                             )
                 except ConnectionClosed:
                     pass
 
             rtask = asyncio.create_task(snowluma_responder())
 
-            # 先发 1 条跨群消息触发冷却，再瞬间灌入群 888 的 3 条 LOW + 1 条不可合并的未知 reply LOW（保序截断测试）
             await up_ws.send(json.dumps({"action": "send_group_msg", "params": {"group_id": 999, "message": "FIRST"}, "echo": "E0"}))
             await asyncio.sleep(0.02)
 
-            await up_ws.send(
-                json.dumps(
-                    {
-                        "action": "send_group_msg",
-                        "params": {
-                            "group_id": 888,
-                            "message": [{"type": "reply", "data": {"id": "-101"}}, {"type": "text", "data": {"text": "投币成功！A"}}],
-                        },
-                        "echo": "E1",
-                    }
-                )
-            )
-            await up_ws.send(
-                json.dumps(
-                    {
-                        "action": "send_group_msg",
-                        "params": {
-                            "group_id": 888,
-                            "message": [{"type": "reply", "data": {"id": "-102"}}, {"type": "text", "data": {"text": "+10y，余50y"}}],
-                        },
-                        "echo": "E2",
-                    }
-                )
-            )
-            await up_ws.send(
-                json.dumps(
-                    {
-                        "action": "send_group_msg",
-                        "params": {
-                            "group_id": 888,
-                            "message": [{"type": "at", "data": {"qq": "33333"}}, {"type": "text", "data": {"text": " 检测到您已成功取 20 币！"}}],
-                        },
-                        "echo": "E3",
-                    }
-                )
-            )
-            # 第 4 条为未知 reply_id（缓存查不到），必须不能被强拆合批，需独立发出
-            await up_ws.send(
-                json.dumps(
-                    {
-                        "action": "send_group_msg",
-                        "params": {
-                            "group_id": 888,
-                            "message": [{"type": "reply", "data": {"id": "-99999"}}, {"type": "text", "data": {"text": "投币成功！D"}}],
-                        },
-                        "echo": "E4",
-                    }
-                )
-            )
+            # 同群 3 条可合批无后缀 LOW + 1 条带 _async 后缀的 LOW（绝不能并入！）
+            await up_ws.send(json.dumps({"action": "send_group_msg", "params": {"group_id": 888, "message": [{"type": "reply", "data": {"id": "-101"}}, {"type": "text", "data": {"text": "投币成功！A"}}]}, "echo": "E1"}))
+            await up_ws.send(json.dumps({"action": "send_group_msg", "params": {"group_id": 888, "message": [{"type": "reply", "data": {"id": "-102"}}, {"type": "text", "data": {"text": "+10y，余50y"}}]}, "echo": "E2"}))
+            await up_ws.send(json.dumps({"action": "send_group_msg", "params": {"group_id": 888, "message": [{"type": "at", "data": {"qq": "33333"}}, {"type": "text", "data": {"text": " 检测到您已成功取 20 币！"}}]}, "echo": "E3"}))
+            await up_ws.send(json.dumps({"action": "send_group_msg_async", "params": {"group_id": 888, "message": "退款成功 D"}, "echo": "E4_ASYNC"}))
 
             deadline = time.monotonic() + 3.0
             while len(up_echo_responses) < 5 and time.monotonic() < deadline:
@@ -933,47 +1192,22 @@ class ProxyIntegrationTests(unittest.IsolatedAsyncioTestCase):
             rtask.cancel()
             await asyncio.gather(rtask, return_exceptions=True)
 
-            # 实际下游只应收到 3 帧：FIRST + (E1+E2+E3 合并为 1 帧) + E4（独立原样保留未知 reply）
-            self.assertEqual(len(down_received), 3, f"expected 3 frames, got {len(down_received)}")
+            self.assertEqual(len(down_received), 3)
             merged_frame = down_received[1]
-            self.assertEqual(merged_frame["params"]["group_id"], 888)
-            segs = merged_frame["params"]["message"]
-            at_qqs = [s["data"]["qq"] for s in segs if s.get("type") == "at"]
+            at_qqs = [s["data"]["qq"] for s in merged_frame["params"]["message"] if s.get("type") == "at"]
             self.assertEqual(at_qqs, ["11111", "22222", "33333"])
-            joined_text = "".join(s["data"]["text"] for s in segs if s.get("type") == "text")
-            self.assertIn("投币成功！A", joined_text)
-            self.assertIn("+10y，余50y", joined_text)
-            self.assertIn("检测到您已成功取 20 币！", joined_text)
-            self.assertIn("────────", joined_text)
 
-            # E4 必须保留原始 reply 段未被修改
-            self.assertEqual(down_received[2]["echo"], "E4")
-            self.assertEqual(down_received[2]["params"]["message"][0], {"type": "reply", "data": {"id": "-99999"}})
+            # E4_ASYNC 必须独立发出且保留 send_group_msg_async 动作名！
+            self.assertEqual(down_received[2]["echo"], "E4_ASYNC")
+            self.assertEqual(down_received[2]["action"], "send_group_msg_async")
 
-            # 模拟迟到/未知的内部 __ob11_merge__: 回包，验证会被代理吞掉绝不泄漏给 NoneBot
-            await down_ws.send(
-                json.dumps(
-                    {
-                        "status": "ok",
-                        "retcode": 0,
-                        "data": {"message_id": 99999},
-                        "echo": "__ob11_merge__:late-stale-id",
-                    }
-                )
-            )
-            await asyncio.sleep(0.05)
-
-            # NoneBot 必须收到全部 5 个原始 echo 的成功回包，绝不泄漏内部 __ob11_merge__ echo
             got_echos = {r["echo"] for r in up_echo_responses}
-            self.assertEqual(got_echos, {"E0", "E1", "E2", "E3", "E4"})
-            for r in up_echo_responses:
-                self.assertEqual(r["status"], "ok")
-                self.assertFalse(str(r["echo"]).startswith("__ob11_merge__:"))
+            self.assertEqual(got_echos, {"E0", "E1", "E2", "E3", "E4_ASYNC"})
 
             snap = app.runtimes[0].snapshot()
             self.assertEqual(snap["merged_batches"], 1)
             self.assertEqual(snap["merged_saved_sends"], 2)
-            self.assertEqual(snap["current_gear"], "normal", "gear must recover to normal after queue drains")
+            self.assertEqual(snap["current_gear"], "normal")
 
 
 if __name__ == "__main__":

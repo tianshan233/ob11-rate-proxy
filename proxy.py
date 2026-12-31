@@ -2,12 +2,12 @@
 """OneBot v11 反向 WebSocket 防封发消息节流代理（ob11-rate-proxy）。
 
 特性：
-- 仅拦截上游（NoneBot）→ 下游（SnowLuma/NapCat）的发送类 Action，其他控制类 API（如 delete_msg）与全部下行事件 0 延迟直通；
+- 仅拦截上游（NoneBot）→ 下游（SnowLuma/NapCat）的发送类 Action（含文本与二进制 JSON 帧），其他控制类 API（如 delete_msg）与全部下行事件 0 延迟直通；
 - 三级业务优先级（HIGH 二维码 > NORMAL 常规/报错 > LOW 成功回执）+ 同优先级按群 Round-Robin 公平轮询 + 交替防饥饿临期提权 + 满队列高优抢占低优；
-- 同群安全合批发送（Coalescing）：同一群队列内积压多条可安全合并的 LOW 纯文本/回执消息时，自动将 reply 借助入站缓存无损转为 @发送者 并合并为 1 条发出，收到回包后按原 echo 扇出回传；绝不合并 HIGH 二维码、NORMAL 告警/前置提示或带图/可撤回消息；
-- 双门槛防过期 + 合成标准 OneBot v11 失败 echo 回包，防止 NoneBot 30s 超时遗留僵尸二维码；
-- 单活会话抢占（含慢握手中断）+ 通道级持久化带锁限速器，断连即丢弃残留未发队列；
-- 双向写锁、禁用 WS 压缩、无帧大小上限、内建 /healthz 健康检查。
+- 严格截止时间护栏（统一融合通道 max_age_s 与单次调用 _timeout）：入队准入、冷却后、获取下游写锁超时与写帧前全链路复查，杜绝写锁阻塞导致过期消息/僵尸二维码发出；
+- 可选同群低优安全合批（默认关闭，仅建议对不需独立撤回的纯播报通道显式开启）：仅合并无后缀 send_group_msg/send_msg 的纯文本/at/可解析 reply；精确跟踪本会话内部合批 ID，不误吞外部 echo；
+- 健壮单活会话切换：先探测/建连上游或验证旧连接活性，拒绝无效候选连接而不踢掉健康旧会话；
+- URL 脱敏日志与健康页、双向写锁、禁用 WS 压缩、无帧大小上限、内建 /healthz 健康检查。
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ import collections
 import dataclasses
 import json
 import logging
+import math
 import os
 import random
 import re
@@ -74,7 +75,11 @@ SEND_ACTIONS: frozenset[str] = frozenset(
     }
 )
 
-MERGEABLE_GROUP_ACTIONS: frozenset[str] = frozenset({"send_group_msg", "send_msg"})
+# 仅允许精确无后缀的标准群发动作参与合批，避免改变 _async / _rate_limited 语义
+EXACT_MERGEABLE_ACTIONS: frozenset[str] = frozenset({"send_group_msg", "send_msg"})
+ALLOWED_MERGE_PARAM_KEYS: frozenset[str] = frozenset(
+    {"group_id", "message", "message_type", "auto_escape", "_timeout"}
+)
 SAFE_MERGE_SEG_TYPES: frozenset[str] = frozenset({"text", "at", "reply"})
 
 FORWARDED_HEADER_WHITELIST: frozenset[str] = frozenset(
@@ -105,6 +110,31 @@ DEFAULT_LOW_REGEXES: tuple[str, ...] = (
 )
 
 
+def sanitize_url(url: str) -> str:
+    """脱敏 URL：移除 userinfo、query、fragment 及路径（仅保留 scheme://host[:port]），防止凭据泄露到日志与 /healthz。"""
+    try:
+        sp = urllib.parse.urlsplit(url)
+        host = sp.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        port = f":{sp.port}" if sp.port is not None else ""
+        if sp.scheme and host:
+            return f"{sp.scheme}://{host}{port}"
+    except ValueError:
+        pass
+    return "<redacted-url>"
+
+
+def unescape_cq_text(text: str) -> str:
+    """按 OneBot v11 字符串消息规范还原普通文本中的 CQ 实体转义（&amp; 最后解码防二次反转义）。"""
+    return (
+        text.replace("&#91;", "[")
+        .replace("&#93;", "]")
+        .replace("&#44;", ",")
+        .replace("&amp;", "&")
+    )
+
+
 def normalize_action(action: str) -> str:
     """剥离 OneBot 常见异步/限速后缀，便于统一匹配发送类动作。"""
     norm = action.strip()
@@ -131,6 +161,41 @@ def extract_target_key(params: Any) -> str:
         if uid is not None and str(uid) != "":
             return f"user:{uid}"
     return "_other"
+
+
+def extract_request_timeout(parsed: dict[str, Any]) -> float | None:
+    """提取 NoneBot v11 / OneBot 单次调用 _timeout（兼容 params._timeout 与顶层 _timeout）。"""
+    candidates: list[Any] = []
+    params = parsed.get("params")
+    if isinstance(params, dict) and "_timeout" in params:
+        candidates.append(params.get("_timeout"))
+    if "_timeout" in parsed:
+        candidates.append(parsed.get("_timeout"))
+    for val in candidates:
+        if isinstance(val, bool) or val is None:
+            continue
+        try:
+            f = float(val)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(f) and f > 0.0:
+            return f
+    return None
+
+
+def compute_deadline(
+    now: float,
+    max_age_s: float,
+    req_timeout_s: float | None,
+    timeout_reserve_s: float,
+) -> float:
+    """计算单调时钟绝对截止时间：取通道 max_age_s 与单次 _timeout（扣除回包余量）的较早者。"""
+    deadline = now + max_age_s
+    if req_timeout_s is not None:
+        reserve = min(timeout_reserve_s, req_timeout_s * 0.25)
+        effective_budget = max(0.0, req_timeout_s - reserve)
+        deadline = min(deadline, now + effective_budget)
+    return deadline
 
 
 def inspect_message_content(params: Any) -> tuple[bool, str]:
@@ -203,7 +268,9 @@ class MessageSenderCache:
 
 @dataclasses.dataclass(frozen=True)
 class CoalesceRules:
-    enabled: bool = True
+    """同群低优消息合批规则（默认关闭；合批后多条消息共享单个真实 message_id，仅对无需独立撤回的播报通道开启）。"""
+
+    enabled: bool = False
     max_merge_count: int = 4
     max_merge_chars: int = 1500
     separator: str = "\n────────\n"
@@ -221,21 +288,23 @@ def extract_mergeable_segments(
     params: Any,
     priority: int,
     sender_cache: MessageSenderCache,
+    is_binary_raw: bool = False,
 ) -> tuple[Any, list[dict[str, Any]], int] | None:
     """判定该消息是否允许参与同群合批。
 
     安全铁律：
-    - 仅允许 PRIO_LOW 群聊消息（send_group_msg 或 send_msg(group)），绝不碰 HIGH 二维码或 NORMAL 报错/前置提示；
+    - 仅允许 PRIO_LOW、非二进制帧、精确无后缀的 send_group_msg / send_msg(group)，且 params 不含未知扩展字段；
     - 仅允许纯 text / at / reply 段且 auto_escape 为假；含 image/video/file/CQ 码字符串一律不合批；
-    - 若带 reply 段，必须能在 sender_cache 中查到同群原发送者以无损转为 @user_id，查不到则不合批（防丢失回复对象）。
-    返回 (group_id, normalized_segments, text_char_len) 或 None。
+    - 字符串消息按 OneBot v11 规范还原 CQ 文本实体转义后再转数组；
+    - 若带 reply 段，必须能在 sender_cache 中查到同群原发送者以无损转为 @user_id，查不到则不合批。
     """
-    if priority != PRIO_LOW:
+    if priority != PRIO_LOW or is_binary_raw:
         return None
-    norm_act = normalize_action(action)
-    if norm_act not in MERGEABLE_GROUP_ACTIONS or not isinstance(params, dict):
+    if action.strip() not in EXACT_MERGEABLE_ACTIONS or not isinstance(params, dict):
         return None
-    if norm_act == "send_msg":
+    if any(k not in ALLOWED_MERGE_PARAM_KEYS for k in params):
+        return None
+    if action.strip() == "send_msg":
         mtype = params.get("message_type")
         if mtype is not None and mtype != "group":
             return None
@@ -250,7 +319,7 @@ def extract_mergeable_segments(
     if isinstance(msg, str):
         if "[CQ:" in msg:
             return None
-        raw_segs = [{"type": "text", "data": {"text": msg}}]
+        raw_segs = [{"type": "text", "data": {"text": unescape_cq_text(msg)}}]
     elif isinstance(msg, list):
         if not msg:
             return None
@@ -265,7 +334,6 @@ def extract_mergeable_segments(
     else:
         return None
 
-    # 转换 reply 段为 @原发送者（避免单条 QQ 消息多个 reply 报错或指错人）
     out_segs: list[dict[str, Any]] = []
     char_len = 0
     existing_at_qqs: set[str] = set()
@@ -273,7 +341,9 @@ def extract_mergeable_segments(
         if seg.get("type") == "at":
             data = seg.get("data")
             if isinstance(data, dict) and data.get("qq") is not None:
-                existing_at_qqs.add(str(data["qq"]))
+                qq_s = str(data["qq"]).strip()
+                if qq_s:
+                    existing_at_qqs.add(qq_s)
 
     for seg in raw_segs:
         stype = seg.get("type")
@@ -282,7 +352,6 @@ def extract_mergeable_segments(
             reply_id = data.get("id")
             sender_uid = sender_cache.lookup_user(reply_id, gid)
             if sender_uid is None:
-                # 查不到原发送者时不强行剥离 reply，保留单条原样发送
                 return None
             if sender_uid not in existing_at_qqs:
                 out_segs.append({"type": "at", "data": {"qq": sender_uid}})
@@ -405,8 +474,8 @@ def extract_forward_headers(
     return forwarded, user_agent, subprotocols
 
 
-def make_overload_echo_payload(echo: Any, reason: str) -> str:
-    return json.dumps(
+def make_overload_echo_payload(echo: Any, reason: str, as_bytes: bool = False) -> str | bytes:
+    txt = json.dumps(
         {
             "status": "failed",
             "retcode": 10004,
@@ -417,6 +486,17 @@ def make_overload_echo_payload(echo: Any, reason: str) -> str:
         },
         ensure_ascii=False,
     )
+    return txt.encode("utf-8") if as_bytes else txt
+
+
+def decode_json_frame(raw: str | bytes) -> tuple[Any, bool]:
+    """尝试将 str 或 UTF-8 bytes 帧解析为 JSON，返回 (parsed_or_None, is_binary)。"""
+    is_bin = isinstance(raw, (bytes, bytearray))
+    try:
+        text = raw.decode("utf-8") if is_bin else raw
+        return json.loads(text), is_bin
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None, is_bin
 
 
 @dataclasses.dataclass(frozen=True)
@@ -433,6 +513,7 @@ class ChannelConfig:
     max_queue_size: int = 12
     max_est_wait_s: float = 20.0
     max_age_s: float = 22.0
+    timeout_reserve_s: float = 0.5
     upstream_open_timeout_s: float = 8.0
     upstream_close_timeout_s: float = 5.0
     upstream_ping_interval_s: float | None = 20.0
@@ -464,6 +545,8 @@ class ChannelConfig:
             raise ValueError(f"{self.name}: max_queue_size must be >= 1")
         if self.max_est_wait_s <= 0 or self.max_age_s <= 0:
             raise ValueError(f"{self.name}: max_est_wait_s and max_age_s must be > 0")
+        if self.timeout_reserve_s < 0:
+            raise ValueError(f"{self.name}: timeout_reserve_s must be >= 0")
         if self.priority.aging_promote_s <= 0:
             raise ValueError(f"{self.name}: priority.aging_promote_s must be > 0")
         self.priority.compile_regexes()
@@ -472,7 +555,7 @@ class ChannelConfig:
 
 @dataclasses.dataclass
 class QueuedSend:
-    raw: str
+    raw: str | bytes
     action: str
     params: Any
     target_key: str
@@ -480,6 +563,8 @@ class QueuedSend:
     has_echo: bool
     echo: Any
     enqueued_at: float
+    deadline_at: float
+    is_binary: bool = False
 
 
 class _RoundRobinTier:
@@ -639,7 +724,7 @@ class PriorityFairSendQueue:
                 item = aged_high
                 self._last_was_aged_promo = False
 
-        # 2. 交替防饥饿：上一条不是低优临期提权时，最多放行 1 条临期 NORMAL/LOW，杜绝整批低优堵死 HIGH 二维码
+        # 2. 交替防饥饿：上一条不是低优临期提权时，最多放行 1 条临期 NORMAL/LOW
         if item is None and not self._last_was_aged_promo:
             for p in (PRIO_NORMAL, PRIO_LOW):
                 if self._tiers[p].size > 0:
@@ -668,12 +753,8 @@ class PriorityFairSendQueue:
         coalesce: CoalesceRules,
         sender_cache: MessageSenderCache,
         now: float,
-        max_age_s: float,
     ) -> tuple[list[tuple[QueuedSend, list[dict[str, Any]]]], list[QueuedSend]]:
-        """严格按同群 FIFO 顺序，从 LOW 层提取同群后续可安全合批的条目；遇到不可合批条目立即停止以保序。
-
-        返回 (accepted_list, expired_list)。
-        """
+        """严格按同群 FIFO 顺序，从 LOW 层提取同群后续可安全合批的条目；遇到不可合批条目立即停止以保序。"""
         tier = self._tiers[PRIO_LOW]
         accepted: list[tuple[QueuedSend, list[dict[str, Any]]]] = []
         expired: list[QueuedSend] = []
@@ -684,13 +765,17 @@ class PriorityFairSendQueue:
             head = tier.peek_bucket_head(target_key)
             if head is None:
                 break
-            if now - head.enqueued_at > max_age_s:
+            if now > head.deadline_at:
                 popped = tier.pop_bucket_head(target_key)
                 if popped is not None:
                     expired.append(popped)
                 continue
             extracted = extract_mergeable_segments(
-                head.action, head.params, head.priority, sender_cache
+                head.action,
+                head.params,
+                head.priority,
+                sender_cache,
+                is_binary_raw=head.is_binary,
             )
             if extracted is None:
                 break
@@ -813,6 +898,29 @@ async def safe_ws_send(ws: Any, lock: asyncio.Lock, payload: str | bytes) -> Non
         await ws.send(payload)
 
 
+async def safe_ws_send_before_deadline(
+    ws: Any,
+    lock: asyncio.Lock,
+    payload: str | bytes,
+    deadline_at: float,
+) -> bool:
+    """在绝对截止时间前获取写锁并复检截止时间后发送；若等锁或持锁前已超时，绝不写入并返回 False。"""
+    remaining = deadline_at - time.monotonic()
+    if remaining <= 0.0:
+        return False
+    try:
+        await asyncio.wait_for(lock.acquire(), timeout=remaining)
+    except TimeoutError:
+        return False
+    try:
+        if time.monotonic() > deadline_at:
+            return False
+        await ws.send(payload)
+        return True
+    finally:
+        lock.release()
+
+
 class ChannelRuntime:
     def __init__(self, config: ChannelConfig) -> None:
         config.validate()
@@ -835,7 +943,7 @@ class ChannelRuntime:
         return {
             "name": self.config.name,
             "listen": f"{self.config.listen_host}:{self.config.listen_port}",
-            "upstream_url": self.config.upstream_url,
+            "upstream": sanitize_url(self.config.upstream_url),
             "base_interval_s": self.config.base_interval_s,
             "burst_interval_s": self.config.burst_interval_s,
             "active_interval_s": self.pacer.active_interval_s,
@@ -844,7 +952,11 @@ class ChannelRuntime:
             "connected": self.stats.connected,
             "last_self_id": self.stats.last_self_id,
             "queue_depth": self._current_queue.total_size if self._current_queue else 0,
-            "queue_tiers": self._current_queue.tier_sizes() if self._current_queue else {"high": 0, "normal": 0, "low": 0},
+            "queue_tiers": (
+                self._current_queue.tier_sizes()
+                if self._current_queue
+                else {"high": 0, "normal": 0, "low": 0}
+            ),
             "sessions_total": self.stats.sessions_total,
             "sent_throttled": self.stats.sent_throttled,
             "sent_by_priority": {
@@ -862,6 +974,67 @@ class ChannelRuntime:
             "dropped_disconnect": self.stats.dropped_disconnect,
         }
 
+    async def _connect_upstream_cancellable(
+        self,
+        upstream_uri: str,
+        connect_kwargs: dict[str, Any],
+        abort_event: asyncio.Event,
+    ) -> tuple[ClientConnection | None, int | None, str]:
+        """建立可被立即中断的上游 WS 连接。返回 (ws_or_None, close_code_on_err, err_reason)。"""
+        cfg = self.config
+
+        async def _open_upstream() -> ClientConnection:
+            return await ws_connect(upstream_uri, **connect_kwargs)
+
+        connect_task = asyncio.create_task(_open_upstream(), name=f"{cfg.name}:connect")
+        abort_task = asyncio.create_task(abort_event.wait(), name=f"{cfg.name}:connect_abort")
+        done_conn, _ = await asyncio.wait(
+            [connect_task, abort_task],
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+
+        if abort_task in done_conn or abort_event.is_set():
+            if not connect_task.done():
+                connect_task.cancel()
+                await asyncio.gather(connect_task, return_exceptions=True)
+            else:
+                if not connect_task.cancelled() and connect_task.exception() is None:
+                    ws_extra = connect_task.result()
+                    await asyncio.gather(ws_extra.close(), return_exceptions=True)
+            LOG.info("[%s] aborted during upstream handshake", cfg.name)
+            return None, None, "aborted"
+
+        abort_task.cancel()
+        await asyncio.gather(abort_task, return_exceptions=True)
+
+        try:
+            ws = connect_task.result()
+        except InvalidStatus as exc:
+            status_code = getattr(getattr(exc, "response", None), "status_code", 0)
+            close_code = 1008 if status_code in (401, 403) else 1014
+            LOG.warning(
+                "[%s] upstream rejected handshake status=%s -> closing downstream code=%d",
+                cfg.name,
+                status_code,
+                close_code,
+            )
+            return None, close_code, f"upstream HTTP {status_code}"
+        except Exception as exc:
+            LOG.warning(
+                "[%s] upstream connect failed (%s: %s) -> closing downstream code=1014",
+                cfg.name,
+                type(exc).__name__,
+                exc,
+            )
+            return None, 1014, "upstream unreachable"
+
+        if abort_event.is_set():
+            await asyncio.gather(ws.close(), return_exceptions=True)
+            LOG.info("[%s] aborted immediately after upstream connect", cfg.name)
+            return None, None, "aborted"
+
+        return ws, None, ""
+
     async def handle_downstream(self, downstream_ws: ServerConnection) -> None:
         cfg = self.config
         req = downstream_ws.request
@@ -877,166 +1050,167 @@ class ChannelRuntime:
         queue = PriorityFairSendQueue(aging_promote_s=cfg.priority.aging_promote_s)
         session = ActiveSession(downstream_ws, queue)
 
-        # 单活会话抢占：若旧会话仍在（或半开/慢握手中），先干净中止并等待收尾再连上游
-        async with self._session_lock:
-            prev = self._active_session
-            if prev is not None and not prev.done.is_set():
-                LOG.warning(
-                    "[%s] preempting previous active session (self_id=%s)",
-                    cfg.name,
-                    self_id or "unknown",
-                )
-                prev.trigger_abort()
-                try:
-                    await asyncio.wait_for(prev.done.wait(), timeout=2.0)
-                except asyncio.TimeoutError:
-                    LOG.warning("[%s] previous session teardown timed out after 2s", cfg.name)
-            self._active_session = session
-            self._current_queue = queue
-            self.stats.sessions_total += 1
-            if self_id:
-                self.stats.last_self_id = self_id
+        connect_kwargs: dict[str, Any] = {
+            "additional_headers": fwd_headers,
+            "user_agent_header": user_agent,
+            "compression": None,
+            "max_size": None,
+            "max_queue": 64,
+            "open_timeout": cfg.upstream_open_timeout_s,
+            "close_timeout": cfg.upstream_close_timeout_s,
+            "ping_interval": cfg.upstream_ping_interval_s,
+            "ping_timeout": cfg.upstream_ping_timeout_s,
+            "proxy": None,
+        }
+        if subprotocols:
+            connect_kwargs["subprotocols"] = subprotocols
 
         upstream_ws: ClientConnection | None = None
+        registered_as_active = False
+
+        # 关键修复（P1-4）：先判定现有会话状态
+        # - 若现有会话已健康在线（prev.upstream_ws is not None）：绝不先踢旧会话！
+        #   先让候选连接尝试建连上游：若候选握手被拒（如 403），仅关闭候选连接，健康旧会话与待发队列 0 损失；
+        #   仅当候选握手成功后再切出旧会话。
+        # - 若无旧会话，或旧会话卡在慢握手尚未建连（prev.upstream_ws is None）：立即中止旧慢握手并登记新会话后建连。
+        async with self._session_lock:
+            prev = self._active_session
+            prev_is_established = (
+                prev is not None and not prev.done.is_set() and prev.upstream_ws is not None
+            )
+            if not prev_is_established:
+                if prev is not None and not prev.done.is_set():
+                    LOG.warning(
+                        "[%s] preempting pending/handshaking session (self_id=%s)",
+                        cfg.name,
+                        self_id or "unknown",
+                    )
+                    prev.trigger_abort()
+                    try:
+                        await asyncio.wait_for(prev.done.wait(), timeout=2.0)
+                    except asyncio.TimeoutError:
+                        LOG.warning("[%s] previous pending session teardown timed out", cfg.name)
+                self._active_session = session
+                self._current_queue = queue
+                registered_as_active = True
+
         down_write_lock = asyncio.Lock()
         up_write_lock = asyncio.Lock()
-        # 登记本次会话中已发出的合并消息：internal_echo -> (orig_echos_list, created_monotonic)
         pending_merges: dict[str, tuple[list[Any], float]] = {}
+        # 仅记录本会话确实生成并清理/完成的内部合批 ID，避免误吞合法外部以同前缀开头的 echo
+        completed_merges: collections.OrderedDict[str, float] = collections.OrderedDict()
+
+        def _remember_completed_merge(internal_id: str, ts: float) -> None:
+            completed_merges[internal_id] = ts
+            completed_merges.move_to_end(internal_id)
+            while len(completed_merges) > 512:
+                completed_merges.popitem(last=False)
 
         try:
-            if session.abort_event.is_set():
-                return
-
-            connect_kwargs: dict[str, Any] = {
-                "additional_headers": fwd_headers,
-                "user_agent_header": user_agent,
-                "compression": None,
-                "max_size": None,
-                "max_queue": 64,
-                "open_timeout": cfg.upstream_open_timeout_s,
-                "close_timeout": cfg.upstream_close_timeout_s,
-                "ping_interval": cfg.upstream_ping_interval_s,
-                "ping_timeout": cfg.upstream_ping_timeout_s,
-                "proxy": None,
-            }
-            if subprotocols:
-                connect_kwargs["subprotocols"] = subprotocols
-
-            async def _open_upstream() -> ClientConnection:
-                return await ws_connect(upstream_uri, **connect_kwargs)
-
-            connect_task = asyncio.create_task(
-                _open_upstream(),
-                name=f"{cfg.name}:connect",
-            )
-            abort_task = asyncio.create_task(
-                session.abort_event.wait(),
-                name=f"{cfg.name}:connect_abort",
-            )
-            done_conn, _ = await asyncio.wait(
-                [connect_task, abort_task],
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-
-            if abort_task in done_conn or session.abort_event.is_set():
-                if not connect_task.done():
-                    connect_task.cancel()
-                    await asyncio.gather(connect_task, return_exceptions=True)
-                else:
-                    if not connect_task.cancelled() and connect_task.exception() is None:
-                        upstream_ws = connect_task.result()
-                LOG.info("[%s] aborted during upstream handshake", cfg.name)
-                return
-
-            abort_task.cancel()
-            await asyncio.gather(abort_task, return_exceptions=True)
-
-            try:
-                upstream_ws = connect_task.result()
-            except InvalidStatus as exc:
-                status_code = getattr(getattr(exc, "response", None), "status_code", 0)
-                close_code = 1008 if status_code in (401, 403) else 1014
-                LOG.warning(
-                    "[%s] upstream rejected handshake status=%s -> closing downstream code=%d",
-                    cfg.name,
-                    status_code,
-                    close_code,
+            if not registered_as_active:
+                # 已有健康旧会话：先对候选连接试探上游握手，握手失败绝不打断旧会话！
+                cand_ws, close_code, err_reason = await self._connect_upstream_cancellable(
+                    upstream_uri, connect_kwargs, session.abort_event
                 )
-                await downstream_ws.close(code=close_code, reason=f"upstream HTTP {status_code}")
-                return
-            except Exception as exc:
-                LOG.warning(
-                    "[%s] upstream connect failed (%s: %s) -> closing downstream code=1014",
-                    cfg.name,
-                    type(exc).__name__,
-                    exc,
+                if cand_ws is None:
+                    if close_code is not None:
+                        await downstream_ws.close(code=close_code, reason=err_reason)
+                    return
+
+                # 候选连接已通过上游握手校验，现在平滑抢占并接管通道
+                async with self._session_lock:
+                    prev = self._active_session
+                    if prev is not None and not prev.done.is_set():
+                        LOG.warning(
+                            "[%s] candidate handshake succeeded; preempting previous session (self_id=%s)",
+                            cfg.name,
+                            self_id or "unknown",
+                        )
+                        prev.trigger_abort()
+                        try:
+                            await asyncio.wait_for(prev.done.wait(), timeout=2.0)
+                        except asyncio.TimeoutError:
+                            LOG.warning("[%s] previous session teardown timed out after 2s", cfg.name)
+                    self._active_session = session
+                    self._current_queue = queue
+                    registered_as_active = True
+                    upstream_ws = cand_ws
+            else:
+                if session.abort_event.is_set():
+                    return
+                cand_ws, close_code, err_reason = await self._connect_upstream_cancellable(
+                    upstream_uri, connect_kwargs, session.abort_event
                 )
-                await downstream_ws.close(code=1014, reason="upstream unreachable")
-                return
+                if cand_ws is None:
+                    if close_code is not None:
+                        await downstream_ws.close(code=close_code, reason=err_reason)
+                    return
+                upstream_ws = cand_ws
 
             if session.abort_event.is_set():
-                LOG.info("[%s] aborted immediately after upstream connect", cfg.name)
                 return
 
             session.upstream_ws = upstream_ws
+            self.stats.sessions_total += 1
+            if self_id:
+                self.stats.last_self_id = self_id
             self.stats.connected = True
             LOG.info(
                 "[%s] paired WS established self_id=%s upstream=%s interval=%.2fs+-%.2fs coalesce=%s",
                 cfg.name,
                 self_id or "unknown",
-                upstream_uri,
+                sanitize_url(upstream_uri),
                 cfg.base_interval_s,
                 cfg.jitter_s,
                 cfg.coalesce.enabled,
             )
 
             async def down_to_up() -> str:
-                # 下游（SnowLuma）→ 上游（NoneBot）：仅快速预筛两类帧（合批回包扇出 & 入站群消息发送者缓存），其余零解析直通
                 async for raw in downstream_ws:
-                    if isinstance(raw, str):
-                        if MERGE_ECHO_PREFIX in raw:
-                            try:
-                                resp_obj = json.loads(raw)
-                            except (UnicodeDecodeError, json.JSONDecodeError):
-                                resp_obj = None
+                    if cfg.coalesce.enabled:
+                        is_bin = isinstance(raw, (bytes, bytearray))
+                        raw_str_hint = (
+                            raw.decode("utf-8", errors="ignore") if is_bin else raw
+                        )
+                        if (pending_merges or completed_merges) and MERGE_ECHO_PREFIX in raw_str_hint:
+                            resp_obj, resp_is_bin = decode_json_frame(raw)
                             if isinstance(resp_obj, dict):
                                 r_echo = resp_obj.get("echo")
-                                if isinstance(r_echo, str) and r_echo.startswith(MERGE_ECHO_PREFIX):
-                                    entry = pending_merges.pop(r_echo, None)
-                                    if entry is None:
+                                if isinstance(r_echo, str):
+                                    if r_echo in pending_merges:
+                                        orig_echos, _ = pending_merges.pop(r_echo)
+                                        _remember_completed_merge(r_echo, time.monotonic())
+                                        for orig in orig_echos:
+                                            fan_obj = dict(resp_obj)
+                                            fan_obj["echo"] = orig
+                                            out_txt = json.dumps(fan_obj, ensure_ascii=False)
+                                            await safe_ws_send(
+                                                upstream_ws,
+                                                up_write_lock,
+                                                out_txt.encode("utf-8") if resp_is_bin else out_txt,
+                                            )
+                                            self.stats.events_upstream += 1
+                                        continue
+                                    if r_echo in completed_merges:
                                         LOG.warning(
-                                            "[%s] swallowed late/unknown internal merge echo=%s",
+                                            "[%s] swallowed late internal merge echo=%s",
                                             cfg.name,
                                             r_echo,
                                         )
                                         continue
-                                    orig_echos, _ = entry
-                                    for orig in orig_echos:
-                                        fan_obj = dict(resp_obj)
-                                        fan_obj["echo"] = orig
-                                        await safe_ws_send(
-                                            upstream_ws,
-                                            up_write_lock,
-                                            json.dumps(fan_obj, ensure_ascii=False),
-                                        )
-                                        self.stats.events_upstream += 1
-                                    continue
 
-                        if cfg.coalesce.enabled and '"group"' in raw and '"message_id"' in raw:
-                            try:
-                                ev = json.loads(raw)
-                                if (
-                                    isinstance(ev, dict)
-                                    and ev.get("post_type") == "message"
-                                    and ev.get("message_type") == "group"
-                                ):
-                                    self.sender_cache.record(
-                                        ev.get("message_id"),
-                                        ev.get("group_id"),
-                                        ev.get("user_id"),
-                                    )
-                            except (UnicodeDecodeError, json.JSONDecodeError):
-                                pass
+                        if '"group"' in raw_str_hint and '"message_id"' in raw_str_hint:
+                            ev, _ = decode_json_frame(raw)
+                            if (
+                                isinstance(ev, dict)
+                                and ev.get("post_type") == "message"
+                                and ev.get("message_type") == "group"
+                            ):
+                                self.sender_cache.record(
+                                    ev.get("message_id"),
+                                    ev.get("group_id"),
+                                    ev.get("user_id"),
+                                )
 
                     await safe_ws_send(upstream_ws, up_write_lock, raw)
                     self.stats.events_upstream += 1
@@ -1044,18 +1218,7 @@ class ChannelRuntime:
 
             async def up_to_down() -> str:
                 async for raw in upstream_ws:
-                    if not isinstance(raw, str):
-                        await safe_ws_send(downstream_ws, down_write_lock, raw)
-                        self.stats.forwarded_direct += 1
-                        continue
-
-                    try:
-                        parsed = json.loads(raw)
-                    except (UnicodeDecodeError, json.JSONDecodeError):
-                        await safe_ws_send(downstream_ws, down_write_lock, raw)
-                        self.stats.forwarded_direct += 1
-                        continue
-
+                    parsed, is_bin = decode_json_frame(raw)
                     if not isinstance(parsed, dict) or not is_send_action(parsed.get("action")):
                         await safe_ws_send(downstream_ws, down_write_lock, raw)
                         self.stats.forwarded_direct += 1
@@ -1069,7 +1232,12 @@ class ChannelRuntime:
                     echo_val = parsed.get("echo")
                     now = time.monotonic()
 
-                    # P0-1 入队准入：只读预判入队后的生效档位（不提前污染 in_burst 状态），避免低优积压误拒高优二维码
+                    # 融合单次调用 _timeout 与通道 max_age_s 计算绝对截止时间
+                    req_timeout = extract_request_timeout(parsed)
+                    deadline_at = compute_deadline(
+                        now, cfg.max_age_s, req_timeout, cfg.timeout_reserve_s
+                    )
+
                     will_burst = self.pacer.in_burst or (
                         cfg.burst_interval_s is not None
                         and (queue.total_size + 1) >= cfg.burst_enter_queue
@@ -1081,10 +1249,11 @@ class ChannelRuntime:
                     )
                     ahead = queue.count_ahead_of(prio)
                     est_wait = ahead * est_interval + self.pacer.remaining_cooldown(now)
-                    if est_wait > cfg.max_est_wait_s:
+
+                    if est_wait > cfg.max_est_wait_s or (now + est_wait) > deadline_at:
                         self.stats.dropped_overload += 1
                         LOG.warning(
-                            "[%s] drop_overload prio=%s action=%s target=%s echo=%s ahead=%d est_wait=%.2fs",
+                            "[%s] drop_overload prio=%s action=%s target=%s echo=%s ahead=%d est_wait=%.3fs budget=%.3fs",
                             cfg.name,
                             PRIO_NAMES[prio],
                             action,
@@ -1092,9 +1261,12 @@ class ChannelRuntime:
                             echo_val,
                             ahead,
                             est_wait,
+                            max(0.0, deadline_at - now),
                         )
                         if has_echo:
-                            err_frame = make_overload_echo_payload(echo_val, "queue overloaded")
+                            err_frame = make_overload_echo_payload(
+                                echo_val, "queue overloaded or exceeds request timeout", as_bytes=is_bin
+                            )
                             await safe_ws_send(upstream_ws, up_write_lock, err_frame)
                         continue
 
@@ -1112,7 +1284,9 @@ class ChannelRuntime:
                                 queue.total_size,
                             )
                             if has_echo:
-                                err_frame = make_overload_echo_payload(echo_val, "queue full")
+                                err_frame = make_overload_echo_payload(
+                                    echo_val, "queue full", as_bytes=is_bin
+                                )
                                 await safe_ws_send(upstream_ws, up_write_lock, err_frame)
                             continue
                         self.stats.dropped_evicted += 1
@@ -1125,7 +1299,9 @@ class ChannelRuntime:
                         )
                         if evicted.has_echo:
                             err_frame = make_overload_echo_payload(
-                                evicted.echo, "evicted by higher priority message"
+                                evicted.echo,
+                                "evicted by higher priority message",
+                                as_bytes=evicted.is_binary,
                             )
                             await safe_ws_send(upstream_ws, up_write_lock, err_frame)
 
@@ -1139,6 +1315,8 @@ class ChannelRuntime:
                             has_echo=has_echo,
                             echo=echo_val,
                             enqueued_at=now,
+                            deadline_at=deadline_at,
+                            is_binary=is_bin,
                         )
                     )
                     if self.pacer.update_gear(queue.total_size):
@@ -1157,13 +1335,32 @@ class ChannelRuntime:
                 stale = [k for k, (_, ts) in pending_merges.items() if now_ts - ts > 120.0]
                 for k in stale:
                     pending_merges.pop(k, None)
+                    _remember_completed_merge(k, now_ts)
+
+            async def _fail_expired_items(items: list[QueuedSend], reason: str) -> None:
+                now_f = time.monotonic()
+                for it in items:
+                    self.stats.dropped_expired += 1
+                    LOG.warning(
+                        "[%s] drop_expired reason=%s prio=%s action=%s target=%s echo=%s age_ms=%d",
+                        cfg.name,
+                        reason,
+                        PRIO_NAMES[it.priority],
+                        it.action,
+                        it.target_key,
+                        it.echo,
+                        int((now_f - it.enqueued_at) * 1000),
+                    )
+                    if it.has_echo:
+                        err_frame = make_overload_echo_payload(
+                            it.echo, reason, as_bytes=it.is_binary
+                        )
+                        await safe_ws_send(upstream_ws, up_write_lock, err_frame)
 
             async def queue_consumer() -> str:
                 while True:
-                    # 先等队列非空（不立即 pop），让高优消息在冷却等待期间仍可插队/抢占
                     await queue.wait_non_empty()
 
-                    # P0-3 通道级带锁节流：先按队列深度评估档位并等待冷却窗口，临发前最后一刻再挑出全局最高优未过期消息
                     async with self.pacer.lock:
                         if self.pacer.update_gear(queue.total_size):
                             LOG.info(
@@ -1188,24 +1385,8 @@ class ChannelRuntime:
                             cand = queue.pop_nowait(now)
                             if cand is None:
                                 break
-                            age = now - cand.enqueued_at
-                            if age > cfg.max_age_s:
-                                self.stats.dropped_expired += 1
-                                LOG.warning(
-                                    "[%s] drop_expired prio=%s action=%s target=%s echo=%s age_ms=%d qdepth=%d",
-                                    cfg.name,
-                                    PRIO_NAMES[cand.priority],
-                                    cand.action,
-                                    cand.target_key,
-                                    cand.echo,
-                                    int(age * 1000),
-                                    queue.total_size,
-                                )
-                                if cand.has_echo:
-                                    err_frame = make_overload_echo_payload(
-                                        cand.echo, "expired in queue"
-                                    )
-                                    await safe_ws_send(upstream_ws, up_write_lock, err_frame)
+                            if now > cand.deadline_at:
+                                await _fail_expired_items([cand], "expired in queue")
                                 continue
                             sent_item = cand
                             break
@@ -1213,9 +1394,8 @@ class ChannelRuntime:
                         if sent_item is None:
                             continue
 
-                        # 同群低优安全合批检查：仅针对 PRIO_LOW 群聊安全文本/at/可解析 reply
-                        payload_to_send = sent_item.raw
-                        merged_count = 1
+                        batch_items: list[QueuedSend] = [sent_item]
+                        payload_to_send: str | bytes = sent_item.raw
                         internal_echo: str | None = None
 
                         if cfg.coalesce.enabled and sent_item.priority == PRIO_LOW:
@@ -1224,6 +1404,7 @@ class ChannelRuntime:
                                 sent_item.params,
                                 sent_item.priority,
                                 self.sender_cache,
+                                is_binary_raw=sent_item.is_binary,
                             )
                             if first_ext is not None:
                                 gid, first_segs, first_chars = first_ext
@@ -1234,21 +1415,11 @@ class ChannelRuntime:
                                     cfg.coalesce,
                                     self.sender_cache,
                                     now_merge,
-                                    cfg.max_age_s,
                                 )
-                                for exp in expired_extras:
-                                    self.stats.dropped_expired += 1
-                                    LOG.warning(
-                                        "[%s] drop_expired_merge_scan prio=LOW target=%s echo=%s",
-                                        cfg.name,
-                                        exp.target_key,
-                                        exp.echo,
+                                if expired_extras:
+                                    await _fail_expired_items(
+                                        expired_extras, "expired during coalesce scan"
                                     )
-                                    if exp.has_echo:
-                                        err_frame = make_overload_echo_payload(
-                                            exp.echo, "expired in queue"
-                                        )
-                                        await safe_ws_send(upstream_ws, up_write_lock, err_frame)
 
                                 if extras:
                                     batch_items = [sent_item] + [x for x, _ in extras]
@@ -1261,19 +1432,37 @@ class ChannelRuntime:
                                         cfg.coalesce.separator,
                                         internal_echo,
                                     )
-                                    merged_count = len(batch_items)
                                     _prune_stale_pending_merges(now_merge)
-                                    # 必须在发送前注册 pending_merges，防 SnowLuma 毫秒级回包 TOCTOU
                                     pending_merges[internal_echo] = (orig_echos, now_merge)
 
+                        # 关键修复（P1-1）：按整批最早截止时间约束写锁等待并在持锁写帧前二次核对！
+                        batch_deadline = min(it.deadline_at for it in batch_items)
                         try:
-                            await safe_ws_send(downstream_ws, down_write_lock, payload_to_send)
+                            was_sent = await safe_ws_send_before_deadline(
+                                downstream_ws, down_write_lock, payload_to_send, batch_deadline
+                            )
                         except Exception:
                             if internal_echo is not None:
                                 pending_merges.pop(internal_echo, None)
                             raise
 
-                        # 仅在发送成功后更新时间戳，并按剩余队列深度回落档位
+                        if not was_sent:
+                            if internal_echo is not None:
+                                pending_merges.pop(internal_echo, None)
+                            await _fail_expired_items(
+                                batch_items, "expired waiting for downstream write lock"
+                            )
+                            if self.pacer.update_gear(queue.total_size):
+                                LOG.info(
+                                    "[%s] gear_switch -> %s (interval=%.2fs, qdepth=%d)",
+                                    cfg.name,
+                                    "burst" if self.pacer.in_burst else "normal",
+                                    self.pacer.active_interval_s,
+                                    queue.total_size,
+                                )
+                            continue
+
+                        merged_count = len(batch_items)
                         self.pacer.last_send_monotonic = time.monotonic()
                         if self.pacer.update_gear(queue.total_size):
                             LOG.info(
@@ -1342,8 +1531,8 @@ class ChannelRuntime:
             LOG.info("[%s] session ended reason=%s", cfg.name, reason)
         finally:
             pending_merges.clear()
+            completed_merges.clear()
             dropped = queue.clear_all()
-            self.pacer.update_gear(0)
             if dropped:
                 self.stats.dropped_disconnect += len(dropped)
                 LOG.warning(
@@ -1362,6 +1551,7 @@ class ChannelRuntime:
                 self.stats.connected = False
                 self._active_session = None
                 self._current_queue = None
+                self.pacer.update_gear(0)
             session.done.set()
 
 
@@ -1415,7 +1605,7 @@ class ProxyApp:
                 cfg.name,
                 cfg.listen_host,
                 cfg.listen_port,
-                cfg.upstream_url,
+                sanitize_url(cfg.upstream_url),
                 cfg.base_interval_s,
                 cfg.jitter_s,
                 cfg.max_queue_size,
@@ -1455,7 +1645,7 @@ def _parse_coalesce_rules(raw: Any) -> CoalesceRules:
         return CoalesceRules()
     sep = raw.get("separator")
     return CoalesceRules(
-        enabled=bool(raw.get("enabled", True)),
+        enabled=bool(raw.get("enabled", False)),
         max_merge_count=int(raw.get("max_merge_count", 4)),
         max_merge_chars=int(raw.get("max_merge_chars", 1500)),
         separator="\n────────\n" if sep is None else str(sep),
@@ -1488,6 +1678,7 @@ def load_config(path: str | Path) -> list[ChannelConfig]:
                 max_queue_size=int(item.get("max_queue_size", 12)),
                 max_est_wait_s=float(item.get("max_est_wait_s", 20.0)),
                 max_age_s=float(item.get("max_age_s", 22.0)),
+                timeout_reserve_s=float(item.get("timeout_reserve_s", 0.5)),
                 upstream_open_timeout_s=float(item.get("upstream_open_timeout_s", 8.0)),
                 upstream_close_timeout_s=float(item.get("upstream_close_timeout_s", 5.0)),
                 upstream_ping_interval_s=(
