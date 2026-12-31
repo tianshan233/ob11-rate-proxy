@@ -34,6 +34,7 @@ from websockets.asyncio.server import ServerConnection, serve as ws_serve
 from websockets.datastructures import Headers
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 from websockets.http11 import Request, Response
+from websockets.protocol import State
 
 logging.basicConfig(
     level=os.environ.get("LOG_LEVEL", "INFO").upper(),
@@ -893,6 +894,23 @@ class ActiveSession:
         self.abort_event.set()
 
 
+def _is_ws_open(ws: Any) -> bool:
+    """检查 websockets 连接是否仍处于 OPEN 状态。"""
+    state = getattr(ws, "state", None)
+    if state is not None:
+        return state is State.OPEN
+    return getattr(ws, "close_code", None) is None
+
+
+def validate_upstream_ws_url(ch_name: str, url: str) -> None:
+    """加载配置时校验 upstream_url 必须为 ws:// 或 wss://，报错信息仅输出脱敏地址。"""
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme.lower() not in ("ws", "wss") or not parsed.hostname:
+        raise ValueError(
+            f"{ch_name}: upstream_url must use ws:// or wss:// with valid host ({sanitize_url(url)})"
+        )
+
+
 async def safe_ws_send(ws: Any, lock: asyncio.Lock, payload: str | bytes) -> None:
     async with lock:
         await ws.send(payload)
@@ -936,6 +954,8 @@ class ChannelRuntime:
         self.sender_cache = MessageSenderCache(config.coalesce.sender_cache_size)
         self.stats = ChannelStats()
         self._session_lock = asyncio.Lock()
+        self._next_conn_seq: int = 0
+        self._active_seq: int = 0
         self._active_session: ActiveSession | None = None
         self._current_queue: PriorityFairSendQueue | None = None
 
@@ -979,8 +999,9 @@ class ChannelRuntime:
         upstream_uri: str,
         connect_kwargs: dict[str, Any],
         abort_event: asyncio.Event,
+        downstream_ws: ServerConnection,
     ) -> tuple[ClientConnection | None, int | None, str]:
-        """建立可被立即中断的上游 WS 连接。返回 (ws_or_None, close_code_on_err, err_reason)。"""
+        """建立可被立即中断的上游 WS 连接，同时监听下游提前断开。返回 (ws_or_None, close_code_on_err, err_reason)。"""
         cfg = self.config
 
         async def _open_upstream() -> ClientConnection:
@@ -988,24 +1009,34 @@ class ChannelRuntime:
 
         connect_task = asyncio.create_task(_open_upstream(), name=f"{cfg.name}:connect")
         abort_task = asyncio.create_task(abort_event.wait(), name=f"{cfg.name}:connect_abort")
-        done_conn, _ = await asyncio.wait(
-            [connect_task, abort_task],
+        down_closed_task = asyncio.create_task(
+            downstream_ws.wait_closed(), name=f"{cfg.name}:down_closed"
+        )
+        done_conn, pending_conn = await asyncio.wait(
+            [connect_task, abort_task, down_closed_task],
             return_when=asyncio.FIRST_COMPLETED,
         )
 
-        if abort_task in done_conn or abort_event.is_set():
-            if not connect_task.done():
-                connect_task.cancel()
-                await asyncio.gather(connect_task, return_exceptions=True)
-            else:
-                if not connect_task.cancelled() and connect_task.exception() is None:
-                    ws_extra = connect_task.result()
-                    await asyncio.gather(ws_extra.close(), return_exceptions=True)
-            LOG.info("[%s] aborted during upstream handshake", cfg.name)
-            return None, None, "aborted"
+        aborted_or_down_closed = (
+            abort_task in done_conn
+            or down_closed_task in done_conn
+            or abort_event.is_set()
+            or not _is_ws_open(downstream_ws)
+        )
+        if aborted_or_down_closed:
+            for t in pending_conn:
+                t.cancel()
+            await asyncio.gather(*pending_conn, return_exceptions=True)
+            if connect_task in done_conn and not connect_task.cancelled() and connect_task.exception() is None:
+                ws_extra = connect_task.result()
+                await asyncio.gather(ws_extra.close(), return_exceptions=True)
+            reason = "aborted" if abort_event.is_set() else "downstream_closed"
+            LOG.info("[%s] %s during upstream handshake", cfg.name, reason)
+            return None, None, reason
 
-        abort_task.cancel()
-        await asyncio.gather(abort_task, return_exceptions=True)
+        for t in pending_conn:
+            t.cancel()
+        await asyncio.gather(*pending_conn, return_exceptions=True)
 
         try:
             ws = connect_task.result()
@@ -1013,24 +1044,26 @@ class ChannelRuntime:
             status_code = getattr(getattr(exc, "response", None), "status_code", 0)
             close_code = 1008 if status_code in (401, 403) else 1014
             LOG.warning(
-                "[%s] upstream rejected handshake status=%s -> closing downstream code=%d",
+                "[%s] upstream rejected handshake upstream=%s status=%s -> closing downstream code=%d",
                 cfg.name,
+                sanitize_url(upstream_uri),
                 status_code,
                 close_code,
             )
             return None, close_code, f"upstream HTTP {status_code}"
         except Exception as exc:
+            # 严禁输出原始异常文本，避免 InvalidURI 等异常将查询参数/用户信息/路径泄露到日志
             LOG.warning(
-                "[%s] upstream connect failed (%s: %s) -> closing downstream code=1014",
+                "[%s] upstream connect failed upstream=%s error=%s -> closing downstream code=1014",
                 cfg.name,
+                sanitize_url(upstream_uri),
                 type(exc).__name__,
-                exc,
             )
             return None, 1014, "upstream unreachable"
 
-        if abort_event.is_set():
+        if abort_event.is_set() or not _is_ws_open(downstream_ws):
             await asyncio.gather(ws.close(), return_exceptions=True)
-            LOG.info("[%s] aborted immediately after upstream connect", cfg.name)
+            LOG.info("[%s] aborted/closed immediately after upstream connect", cfg.name)
             return None, None, "aborted"
 
         return ws, None, ""
@@ -1068,12 +1101,17 @@ class ChannelRuntime:
         upstream_ws: ClientConnection | None = None
         registered_as_active = False
 
-        # 关键修复（P1-4）：先判定现有会话状态
+        # 关键修复（P1-4 & 并发重连竞态）：
+        # - 为每次接入分配严格递增序号 conn_seq；
         # - 若现有会话已健康在线（prev.upstream_ws is not None）：绝不先踢旧会话！
-        #   先让候选连接尝试建连上游：若候选握手被拒（如 403），仅关闭候选连接，健康旧会话与待发队列 0 损失；
-        #   仅当候选握手成功后再切出旧会话。
+        #   先让候选连接在锁外试探上游握手（同时监听 downstream_ws 断开）；
+        #   候选握手完成后重拿锁做三重核对（未中止 + 两端仍在线 + conn_seq >= _active_seq），全过才平滑抢占旧会话；
         # - 若无旧会话，或旧会话卡在慢握手尚未建连（prev.upstream_ws is None）：立即中止旧慢握手并登记新会话后建连。
         async with self._session_lock:
+            self._next_conn_seq += 1
+            conn_seq = self._next_conn_seq
+            if not _is_ws_open(downstream_ws):
+                return
             prev = self._active_session
             prev_is_established = (
                 prev is not None and not prev.done.is_set() and prev.upstream_ws is not None
@@ -1091,11 +1129,14 @@ class ChannelRuntime:
                     except asyncio.TimeoutError:
                         LOG.warning("[%s] previous pending session teardown timed out", cfg.name)
                 self._active_session = session
+                self._active_seq = conn_seq
                 self._current_queue = queue
                 registered_as_active = True
 
         down_write_lock = asyncio.Lock()
         up_write_lock = asyncio.Lock()
+        direct_down_q: asyncio.Queue[str | bytes] = asyncio.Queue(maxsize=256)
+        up_reply_q: asyncio.Queue[str | bytes] = asyncio.Queue(maxsize=512)
         pending_merges: dict[str, tuple[list[Any], float]] = {}
         # 仅记录本会话确实生成并清理/完成的内部合批 ID，避免误吞合法外部以同前缀开头的 echo
         completed_merges: collections.OrderedDict[str, float] = collections.OrderedDict()
@@ -1106,19 +1147,46 @@ class ChannelRuntime:
             while len(completed_merges) > 512:
                 completed_merges.popitem(last=False)
 
+        def _enqueue_up_reply(frame: str | bytes) -> None:
+            try:
+                up_reply_q.put_nowait(frame)
+            except asyncio.QueueFull:
+                raise RuntimeError("upstream reply write queue overflow") from None
+
         try:
             if not registered_as_active:
-                # 已有健康旧会话：先对候选连接试探上游握手，握手失败绝不打断旧会话！
+                # 已有健康旧会话：先对候选连接试探上游握手，握手失败或下游提前关闭绝不打断旧会话！
                 cand_ws, close_code, err_reason = await self._connect_upstream_cancellable(
-                    upstream_uri, connect_kwargs, session.abort_event
+                    upstream_uri, connect_kwargs, session.abort_event, downstream_ws
                 )
                 if cand_ws is None:
-                    if close_code is not None:
+                    if close_code is not None and _is_ws_open(downstream_ws):
                         await downstream_ws.close(code=close_code, reason=err_reason)
                     return
 
-                # 候选连接已通过上游握手校验，现在平滑抢占并接管通道
+                # 候选连接握手成功，持锁原子核对活性与连接序号后再决定是否接管
                 async with self._session_lock:
+                    stale_or_dead = (
+                        session.abort_event.is_set()
+                        or not _is_ws_open(downstream_ws)
+                        or not _is_ws_open(cand_ws)
+                        or conn_seq < self._active_seq
+                    )
+                    if stale_or_dead:
+                        LOG.info(
+                            "[%s] discarding stale/closed candidate seq=%d active_seq=%d",
+                            cfg.name,
+                            conn_seq,
+                            self._active_seq,
+                        )
+                        await asyncio.gather(cand_ws.close(), return_exceptions=True)
+                        if _is_ws_open(downstream_ws):
+                            await asyncio.gather(
+                                downstream_ws.close(code=1000, reason="superseded by newer connection"),
+                                return_exceptions=True,
+                            )
+                        return
+
                     prev = self._active_session
                     if prev is not None and not prev.done.is_set():
                         LOG.warning(
@@ -1131,26 +1199,40 @@ class ChannelRuntime:
                             await asyncio.wait_for(prev.done.wait(), timeout=2.0)
                         except asyncio.TimeoutError:
                             LOG.warning("[%s] previous session teardown timed out after 2s", cfg.name)
+                    if not _is_ws_open(downstream_ws) or not _is_ws_open(cand_ws):
+                        await asyncio.gather(cand_ws.close(), return_exceptions=True)
+                        return
                     self._active_session = session
+                    self._active_seq = conn_seq
                     self._current_queue = queue
+                    session.upstream_ws = cand_ws
                     registered_as_active = True
                     upstream_ws = cand_ws
             else:
-                if session.abort_event.is_set():
+                if session.abort_event.is_set() or not _is_ws_open(downstream_ws):
                     return
                 cand_ws, close_code, err_reason = await self._connect_upstream_cancellable(
-                    upstream_uri, connect_kwargs, session.abort_event
+                    upstream_uri, connect_kwargs, session.abort_event, downstream_ws
                 )
                 if cand_ws is None:
-                    if close_code is not None:
+                    if close_code is not None and _is_ws_open(downstream_ws):
                         await downstream_ws.close(code=close_code, reason=err_reason)
                     return
-                upstream_ws = cand_ws
+                async with self._session_lock:
+                    if (
+                        self._active_session is not session
+                        or session.abort_event.is_set()
+                        or not _is_ws_open(downstream_ws)
+                        or not _is_ws_open(cand_ws)
+                    ):
+                        await asyncio.gather(cand_ws.close(), return_exceptions=True)
+                        return
+                    session.upstream_ws = cand_ws
+                    upstream_ws = cand_ws
 
             if session.abort_event.is_set():
                 return
 
-            session.upstream_ws = upstream_ws
             self.stats.sessions_total += 1
             if self_id:
                 self.stats.last_self_id = self_id
@@ -1164,6 +1246,17 @@ class ChannelRuntime:
                 cfg.jitter_s,
                 cfg.coalesce.enabled,
             )
+
+            async def direct_down_writer() -> str:
+                while True:
+                    raw_direct = await direct_down_q.get()
+                    await safe_ws_send(downstream_ws, down_write_lock, raw_direct)
+                    self.stats.forwarded_direct += 1
+
+            async def up_reply_writer() -> str:
+                while True:
+                    reply_frame = await up_reply_q.get()
+                    await safe_ws_send(upstream_ws, up_write_lock, reply_frame)
 
             async def down_to_up() -> str:
                 async for raw in downstream_ws:
@@ -1218,10 +1311,15 @@ class ChannelRuntime:
 
             async def up_to_down() -> str:
                 async for raw in upstream_ws:
+                    # 关键修复（P1）：收帧即计时，且将直通写帧与失败回包解耦至独立有界写队列，
+                    # 绝不让慢控制帧阻塞读取循环而重新计时后续发送请求！
+                    received_at = time.monotonic()
                     parsed, is_bin = decode_json_frame(raw)
                     if not isinstance(parsed, dict) or not is_send_action(parsed.get("action")):
-                        await safe_ws_send(downstream_ws, down_write_lock, raw)
-                        self.stats.forwarded_direct += 1
+                        try:
+                            direct_down_q.put_nowait(raw)
+                        except asyncio.QueueFull:
+                            raise RuntimeError("direct downstream write queue overflow") from None
                         continue
 
                     action = str(parsed["action"])
@@ -1230,7 +1328,7 @@ class ChannelRuntime:
                     prio = self.classifier.classify(params)
                     has_echo = "echo" in parsed and parsed["echo"] is not None
                     echo_val = parsed.get("echo")
-                    now = time.monotonic()
+                    now = received_at
 
                     # 融合单次调用 _timeout 与通道 max_age_s 计算绝对截止时间
                     req_timeout = extract_request_timeout(parsed)
@@ -1267,7 +1365,7 @@ class ChannelRuntime:
                             err_frame = make_overload_echo_payload(
                                 echo_val, "queue overloaded or exceeds request timeout", as_bytes=is_bin
                             )
-                            await safe_ws_send(upstream_ws, up_write_lock, err_frame)
+                            _enqueue_up_reply(err_frame)
                         continue
 
                     if queue.total_size >= cfg.max_queue_size:
@@ -1287,7 +1385,7 @@ class ChannelRuntime:
                                 err_frame = make_overload_echo_payload(
                                     echo_val, "queue full", as_bytes=is_bin
                                 )
-                                await safe_ws_send(upstream_ws, up_write_lock, err_frame)
+                                _enqueue_up_reply(err_frame)
                             continue
                         self.stats.dropped_evicted += 1
                         LOG.warning(
@@ -1303,7 +1401,7 @@ class ChannelRuntime:
                                 "evicted by higher priority message",
                                 as_bytes=evicted.is_binary,
                             )
-                            await safe_ws_send(upstream_ws, up_write_lock, err_frame)
+                            _enqueue_up_reply(err_frame)
 
                     queue.put_nowait(
                         QueuedSend(
@@ -1355,7 +1453,7 @@ class ChannelRuntime:
                         err_frame = make_overload_echo_payload(
                             it.echo, reason, as_bytes=it.is_binary
                         )
-                        await safe_ws_send(upstream_ws, up_write_lock, err_frame)
+                        _enqueue_up_reply(err_frame)
 
             async def queue_consumer() -> str:
                 while True:
@@ -1508,6 +1606,8 @@ class ChannelRuntime:
             tasks = [
                 asyncio.create_task(down_to_up(), name=f"{cfg.name}:down_to_up"),
                 asyncio.create_task(up_to_down(), name=f"{cfg.name}:up_to_down"),
+                asyncio.create_task(direct_down_writer(), name=f"{cfg.name}:direct_down"),
+                asyncio.create_task(up_reply_writer(), name=f"{cfg.name}:up_reply"),
                 asyncio.create_task(queue_consumer(), name=f"{cfg.name}:consumer"),
                 asyncio.create_task(watch_abort(), name=f"{cfg.name}:abort"),
             ]
@@ -1660,12 +1760,15 @@ def load_config(path: str | Path) -> list[ChannelConfig]:
         raise ValueError("config must contain a non-empty 'channels' list")
     channels: list[ChannelConfig] = []
     for item in raw_channels:
+        ch_name = str(item["name"])
+        up_url = str(item["upstream_url"])
+        validate_upstream_ws_url(ch_name, up_url)
         channels.append(
             ChannelConfig(
-                name=str(item["name"]),
+                name=ch_name,
                 listen_host=str(item.get("listen_host", "0.0.0.0")),
                 listen_port=int(item["listen_port"]),
-                upstream_url=str(item["upstream_url"]),
+                upstream_url=up_url,
                 base_interval_s=float(item.get("base_interval_s", 2.0)),
                 burst_interval_s=(
                     None

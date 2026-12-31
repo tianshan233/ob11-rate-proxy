@@ -841,6 +841,7 @@ class ProxyIntegrationTests(unittest.IsolatedAsyncioTestCase):
         app = await self._start_proxy(cfg)
 
         down_received: list[dict[str, Any]] = []
+        warmup_seen = asyncio.Event()
         async with ws_connect(f"ws://127.0.0.1:{px_port}/onebot/v11/ws", compression=None, proxy=None) as down_ws:
             await asyncio.wait_for(up_connected.wait(), timeout=3.0)
             up_ws = up_ws_holder[0]
@@ -848,13 +849,16 @@ class ProxyIntegrationTests(unittest.IsolatedAsyncioTestCase):
             async def reader() -> None:
                 try:
                     async for m in down_ws:
-                        down_received.append(json.loads(m))
+                        d = json.loads(m)
+                        down_received.append(d)
+                        if d.get("echo") == "L0":
+                            warmup_seen.set()
                 except ConnectionClosed:
                     pass
 
             rtask = asyncio.create_task(reader())
             await up_ws.send(json.dumps({"action": "send_group_msg", "params": {"group_id": 1, "message": "投币成功！0"}, "echo": "L0"}))
-            await asyncio.sleep(0.02)
+            await asyncio.wait_for(warmup_seen.wait(), timeout=2.0)
             await up_ws.send(json.dumps({"action": "send_group_msg", "params": {"group_id": 2, "message": "投币成功！1"}, "echo": "L1"}))
             await up_ws.send(json.dumps({"action": "send_group_msg", "params": {"group_id": 3, "message": "投币成功！2"}, "echo": "L2"}))
             await up_ws.send(json.dumps({"action": "send_group_msg", "params": {"group_id": 4, "message": "这是取币，二维码有效期120秒"}, "echo": "QR_VIP"}))
@@ -866,13 +870,133 @@ class ProxyIntegrationTests(unittest.IsolatedAsyncioTestCase):
             sent_echos = [d["echo"] for d in down_received]
             evicted_echos = [r["echo"] for r in up_responses if r.get("retcode") == 10004]
             self.assertIn("QR_VIP", sent_echos)
+            self.assertEqual(sent_echos[0], "L0")
             self.assertEqual(sent_echos[1], "QR_VIP")
             self.assertEqual(len(evicted_echos), 1)
             self.assertEqual(app.runtimes[0].snapshot()["dropped_evicted"], 1)
 
     async def test_queue_full_and_est_wait_and_real_queue_expiry_separately(self) -> None:
         """拆分验证三个独立路径：队列满(drop_full)、预估超时(drop_overload)、实际队列过期(dropped_expired)。"""
-        # 1) 队列满 + 预计等待超限
+        # 1) 独立验证 drop_full（满队列且同级无可淘汰低优）
+        up_port1 = free_port()
+        px_port1 = free_port()
+        up_conn1 = asyncio.Event()
+        up_ws1: list[ServerConnection] = []
+        up_resp1: list[dict[str, Any]] = []
+
+        async def mock_nb1(ws: ServerConnection) -> None:
+            up_ws1.append(ws)
+            up_conn1.set()
+            try:
+                async for msg in ws:
+                    up_resp1.append(json.loads(msg))
+            except ConnectionClosed:
+                pass
+
+        srv1 = await ws_serve(mock_nb1, "127.0.0.1", up_port1, compression=None)
+        self._servers.append(srv1)
+        cfg1 = ChannelConfig(
+            name="test-drop-full",
+            listen_host="127.0.0.1",
+            listen_port=px_port1,
+            upstream_url=f"ws://127.0.0.1:{up_port1}/ws",
+            base_interval_s=0.30,
+            jitter_s=0.0,
+            max_queue_size=1,
+            max_est_wait_s=5.0,
+            max_age_s=5.0,
+            downstream_ping_interval_s=None,
+            upstream_ping_interval_s=None,
+        )
+        app1 = await self._start_proxy(cfg1)
+        rt1 = app1.runtimes[0]
+        w1_seen = asyncio.Event()
+        async with ws_connect(f"ws://127.0.0.1:{px_port1}/ws", compression=None, proxy=None) as down1:
+            await asyncio.wait_for(up_conn1.wait(), timeout=2.0)
+
+            async def r1() -> None:
+                try:
+                    async for m in down1:
+                        if json.loads(m).get("echo") == "W1":
+                            w1_seen.set()
+                except ConnectionClosed:
+                    pass
+
+            rt1_task = asyncio.create_task(r1())
+            await up_ws1[0].send(json.dumps({"action": "send_group_msg", "params": {"group_id": 1, "message": "w"}, "echo": "W1"}))
+            await asyncio.wait_for(w1_seen.wait(), timeout=2.0)
+            await up_ws1[0].send(json.dumps({"action": "send_group_msg", "params": {"group_id": 2, "message": "投币成功！1"}, "echo": "Q1"}))
+            await up_ws1[0].send(json.dumps({"action": "send_group_msg", "params": {"group_id": 3, "message": "投币成功！2"}, "echo": "Q2_FULL"}))
+            await asyncio.sleep(0.10)
+            rt1_task.cancel()
+            await asyncio.gather(rt1_task, return_exceptions=True)
+
+            full_fails = [r for r in up_resp1 if r.get("echo") == "Q2_FULL" and r.get("retcode") == 10004]
+            self.assertEqual(len(full_fails), 1)
+            self.assertIn("queue full", full_fails[0].get("message", ""))
+            self.assertEqual(rt1.stats.dropped_overload, 1)
+            self.assertEqual(rt1.stats.dropped_expired, 0)
+
+        # 2) 独立验证 drop_overload（max_est_wait_s 准入超限）
+        up_port2 = free_port()
+        px_port2 = free_port()
+        up_conn2 = asyncio.Event()
+        up_ws2: list[ServerConnection] = []
+        up_resp2: list[dict[str, Any]] = []
+
+        async def mock_nb2(ws: ServerConnection) -> None:
+            up_ws2.append(ws)
+            up_conn2.set()
+            try:
+                async for msg in ws:
+                    up_resp2.append(json.loads(msg))
+            except ConnectionClosed:
+                pass
+
+        srv2 = await ws_serve(mock_nb2, "127.0.0.1", up_port2, compression=None)
+        self._servers.append(srv2)
+        cfg2 = ChannelConfig(
+            name="test-est-wait",
+            listen_host="127.0.0.1",
+            listen_port=px_port2,
+            upstream_url=f"ws://127.0.0.1:{up_port2}/ws",
+            base_interval_s=0.40,
+            jitter_s=0.0,
+            max_queue_size=8,
+            max_est_wait_s=0.20,
+            max_age_s=5.0,
+            downstream_ping_interval_s=None,
+            upstream_ping_interval_s=None,
+        )
+        app2 = await self._start_proxy(cfg2)
+        rt2 = app2.runtimes[0]
+        w2_seen = asyncio.Event()
+        async with ws_connect(f"ws://127.0.0.1:{px_port2}/ws", compression=None, proxy=None) as down2:
+            await asyncio.wait_for(up_conn2.wait(), timeout=2.0)
+
+            async def r2() -> None:
+                try:
+                    async for m in down2:
+                        if json.loads(m).get("echo") == "W2":
+                            w2_seen.set()
+                except ConnectionClosed:
+                    pass
+
+            rt2_task = asyncio.create_task(r2())
+            await up_ws2[0].send(json.dumps({"action": "send_group_msg", "params": {"group_id": 1, "message": "w"}, "echo": "W2"}))
+            await asyncio.wait_for(w2_seen.wait(), timeout=2.0)
+            await up_ws2[0].send(json.dumps({"action": "send_group_msg", "params": {"group_id": 2, "message": "投币成功！over"}, "echo": "OVER_WAIT"}))
+            await asyncio.sleep(0.10)
+            rt2_task.cancel()
+            await asyncio.gather(rt2_task, return_exceptions=True)
+
+            over_fails = [r for r in up_resp2 if r.get("echo") == "OVER_WAIT" and r.get("retcode") == 10004]
+            self.assertEqual(len(over_fails), 1)
+            self.assertIn("overloaded", over_fails[0].get("message", ""))
+            self.assertEqual(rt2.stats.dropped_overload, 1)
+            self.assertEqual(rt2.stats.dropped_expired, 0)
+
+        # 3) 独立验证真实队列过期（dropped_expired == 1 且 dropped_overload == 0）
         up_port = free_port()
         px_port = free_port()
         up_connected = asyncio.Event()
@@ -891,7 +1015,7 @@ class ProxyIntegrationTests(unittest.IsolatedAsyncioTestCase):
         srv = await ws_serve(mock_nonebot, "127.0.0.1", up_port, compression=None)
         self._servers.append(srv)
 
-        # 用高优插队挤占低优导致低优真实在队列中过期（验证 dropped_expired == 1 且 dropped_overload == 0！）
+        # 2×0.16s=0.32s < max_age_s=0.42s < 3×0.16s=0.48s，确保 H1/H2 稳定准入发出、LOW_EXP 稳定在队列中真实过期
         cfg = ChannelConfig(
             name="test-real-expire",
             listen_host="127.0.0.1",
@@ -901,7 +1025,7 @@ class ProxyIntegrationTests(unittest.IsolatedAsyncioTestCase):
             jitter_s=0.0,
             max_queue_size=6,
             max_est_wait_s=5.0,
-            max_age_s=0.35,
+            max_age_s=0.42,
             priority=PriorityRules(aging_promote_s=10.0),
             downstream_ping_interval_s=None,
             upstream_ping_interval_s=None,
@@ -910,6 +1034,7 @@ class ProxyIntegrationTests(unittest.IsolatedAsyncioTestCase):
         rt = app.runtimes[0]
 
         down_received: list[dict[str, Any]] = []
+        w_seen = asyncio.Event()
         async with ws_connect(f"ws://127.0.0.1:{px_port}/onebot/v11/ws", compression=None, proxy=None) as down_ws:
             await asyncio.wait_for(up_connected.wait(), timeout=2.0)
             up_ws = up_ws_holder[0]
@@ -917,20 +1042,22 @@ class ProxyIntegrationTests(unittest.IsolatedAsyncioTestCase):
             async def reader() -> None:
                 try:
                     async for m in down_ws:
-                        down_received.append(json.loads(m))
+                        d = json.loads(m)
+                        down_received.append(d)
+                        if d.get("echo") == "W":
+                            w_seen.set()
                 except ConnectionClosed:
                     pass
 
             rtask = asyncio.create_task(reader())
 
-            # 首条预热 -> 排入 1 条 LOW (est_wait=0.18 <= 0.30, 成功入队) -> 紧跟 2 条 HIGH 插队将其挤过 0.30s 真实过期！
             await up_ws.send(json.dumps({"action": "send_group_msg", "params": {"group_id": 1, "message": "w"}, "echo": "W"}))
-            await asyncio.sleep(0.01)
+            await asyncio.wait_for(w_seen.wait(), timeout=2.0)
             await up_ws.send(json.dumps({"action": "send_group_msg", "params": {"group_id": 2, "message": "投币成功！slow"}, "echo": "LOW_EXP"}))
             await up_ws.send(json.dumps({"action": "send_group_msg", "params": {"group_id": 3, "message": "二维码有效期120秒"}, "echo": "H1"}))
             await up_ws.send(json.dumps({"action": "send_group_msg", "params": {"group_id": 4, "message": "二维码有效期120秒"}, "echo": "H2"}))
 
-            await asyncio.sleep(0.65)
+            await asyncio.sleep(0.70)
             rtask.cancel()
             await asyncio.gather(rtask, return_exceptions=True)
 
@@ -1208,6 +1335,222 @@ class ProxyIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(snap["merged_batches"], 1)
             self.assertEqual(snap["merged_saved_sends"], 2)
             self.assertEqual(snap["current_gear"], "normal")
+
+    async def test_blocked_control_frame_does_not_reset_subsequent_send_deadline(self) -> None:
+        """回归复审 P1-1：控制帧先阻塞下游写锁时，控制帧前后两条二维码请求都必须按收帧时刻过期，绝不延后发出。"""
+        up_port = free_port()
+        px_port = free_port()
+        up_connected = asyncio.Event()
+        up_ws_holder: list[ServerConnection] = []
+
+        async def mock_nonebot(ws: ServerConnection) -> None:
+            up_ws_holder.append(ws)
+            up_connected.set()
+            await ws.wait_closed()
+
+        srv = await ws_serve(mock_nonebot, "127.0.0.1", up_port, compression=None)
+        self._servers.append(srv)
+
+        cfg = ChannelConfig(
+            name="test-ctrl-block-order",
+            listen_host="127.0.0.1",
+            listen_port=px_port,
+            upstream_url=f"ws://127.0.0.1:{up_port}/ws",
+            base_interval_s=0.14,
+            jitter_s=0.0,
+            max_queue_size=12,
+            max_est_wait_s=5.0,
+            max_age_s=0.30,
+            downstream_ping_interval_s=None,
+            upstream_ping_interval_s=None,
+        )
+        app = await self._start_proxy(cfg)
+        rt = app.runtimes[0]
+
+        async with ws_connect(f"ws://127.0.0.1:{px_port}/ws", compression=None, proxy=None) as down_ws:
+            await asyncio.wait_for(up_connected.wait(), timeout=2.0)
+            up_ws = up_ws_holder[0]
+
+            await up_ws.send(json.dumps({"action": "send_group_msg", "params": {"group_id": 1, "message": "w"}, "echo": "W"}))
+            self.assertEqual(json.loads(await asyncio.wait_for(down_ws.recv(), timeout=2.0))["echo"], "W")
+
+            assert rt._active_session is not None
+            writer = rt._active_session.downstream_ws
+            orig_send = writer.send
+            locked = asyncio.Event()
+            release = asyncio.Event()
+
+            async def slow_ctrl(data: Any) -> Any:
+                if json.loads(data).get("action") == "get_status":
+                    locked.set()
+                    await release.wait()
+                return await orig_send(data)
+
+            writer.send = slow_ctrl  # type: ignore[method-assign]
+
+            await up_ws.send(json.dumps({"action": "send_group_msg", "params": {"group_id": 1, "message": "二维码有效期"}, "echo": "before"}))
+            await up_ws.send(json.dumps({"action": "get_status", "params": {}, "echo": "ctrl"}))
+            await asyncio.wait_for(locked.wait(), timeout=2.0)
+
+            # 在控制帧已阻塞下游写锁后，再送入第二条二维码请求
+            await up_ws.send(json.dumps({"action": "send_group_msg", "params": {"group_id": 1, "message": "二维码有效期", "_timeout": 0.45}, "echo": "after"}))
+
+            # 两条二维码都必须在解锁前因超过 0.30s 截止时间各自收到 retcode=10004
+            r1 = json.loads(await asyncio.wait_for(up_ws.recv(), timeout=1.0))
+            r2 = json.loads(await asyncio.wait_for(up_ws.recv(), timeout=1.0))
+            self.assertEqual({r1["echo"], r2["echo"]}, {"before", "after"})
+            self.assertEqual(r1["retcode"], 10004)
+            self.assertEqual(r2["retcode"], 10004)
+
+            release.set()
+            ctrl_frame = json.loads(await asyncio.wait_for(down_ws.recv(), timeout=1.0))
+            self.assertEqual(ctrl_frame["echo"], "ctrl")
+            with self.assertRaises(TimeoutError):
+                await asyncio.wait_for(down_ws.recv(), timeout=0.35)
+            self.assertEqual(rt.stats.sent_high, 0)
+            self.assertEqual(rt.stats.dropped_expired, 2)
+
+    async def test_concurrent_reconnect_disconnected_or_stale_candidate_cannot_preempt(self) -> None:
+        """回归复审 P1-2：握手期间已断开的候选 B、以及被更新连接 C 超越的迟到候选 B 均不得踢掉健康会话。"""
+        for mode in ("B_disconnected", "C_newer"):
+            up_port = free_port()
+            px_port = free_port()
+            accepted: asyncio.Queue[ServerConnection] = asyncio.Queue()
+            entered = asyncio.Event()
+            release = asyncio.Event()
+            count = 0
+
+            async def gate(ws: ServerConnection, request: Request) -> Response | None:
+                nonlocal count
+                count += 1
+                if count == 2:
+                    entered.set()
+                    await release.wait()
+                return None
+
+            async def mock_nonebot(ws: ServerConnection) -> None:
+                accepted.put_nowait(ws)
+                await ws.wait_closed()
+
+            srv = await ws_serve(mock_nonebot, "127.0.0.1", up_port, process_request=gate, compression=None)
+            self._servers.append(srv)
+
+            cfg = ChannelConfig(
+                name=f"test-reconn-{mode}",
+                listen_host="127.0.0.1",
+                listen_port=px_port,
+                upstream_url=f"ws://127.0.0.1:{up_port}/ws",
+                base_interval_s=0.60,
+                jitter_s=0.0,
+                downstream_ping_interval_s=None,
+                upstream_ping_interval_s=None,
+            )
+            app = await self._start_proxy(cfg)
+            rt = app.runtimes[0]
+            uri = f"ws://127.0.0.1:{px_port}/ws"
+
+            a = await ws_connect(uri, compression=None, proxy=None)
+            b = None
+            c = None
+            try:
+                up_a = await asyncio.wait_for(accepted.get(), timeout=2.0)
+                await up_a.send(json.dumps({"action": "send_group_msg", "params": {"group_id": 1, "message": "w"}, "echo": "W"}))
+                self.assertEqual(json.loads(await asyncio.wait_for(a.recv(), timeout=2.0))["echo"], "W")
+                orig_a = rt._active_session
+
+                b = await ws_connect(uri, compression=None, proxy=None)
+                await asyncio.wait_for(entered.wait(), timeout=2.0)
+
+                if mode == "B_disconnected":
+                    await b.close()
+                    await up_a.send(json.dumps({"action": "send_group_msg", "params": {"group_id": 1, "message": "hold"}, "echo": "waiting-A"}))
+                    deadline = time.monotonic() + 1.0
+                    while rt.snapshot()["queue_depth"] != 1 and time.monotonic() < deadline:
+                        await asyncio.sleep(0.01)
+                    target_session, target_ws = orig_a, a
+                else:
+                    c = await ws_connect(uri, compression=None, proxy=None)
+                    up_c = await asyncio.wait_for(accepted.get(), timeout=2.0)
+                    await asyncio.wait_for(a.wait_closed(), timeout=2.0)
+                    deadline = time.monotonic() + 1.0
+                    while rt.stats.sessions_total < 2 and time.monotonic() < deadline:
+                        await asyncio.sleep(0.01)
+                    target_session, target_ws = rt._active_session, c
+                    await up_c.send(json.dumps({"action": "send_group_msg", "params": {"group_id": 1, "message": "hold"}, "echo": "waiting-C"}))
+                    deadline = time.monotonic() + 1.0
+                    while rt.snapshot()["queue_depth"] != 1 and time.monotonic() < deadline:
+                        await asyncio.sleep(0.01)
+
+                release.set()
+                await asyncio.sleep(0.25)
+
+                self.assertIs(rt._active_session, target_session, msg=mode)
+                self.assertIsNone(target_ws.close_code, msg=mode)
+                self.assertTrue(rt.stats.connected, msg=mode)
+                self.assertEqual(rt.stats.dropped_disconnect, 0, msg=mode)
+                if mode == "C_newer":
+                    await asyncio.wait_for(b.wait_closed(), timeout=2.0)
+                    self.assertIsNotNone(b.close_code)
+            finally:
+                release.set()
+                await a.close()
+                if b is not None:
+                    await b.close()
+                if c is not None:
+                    await c.close()
+
+    async def test_connect_exception_log_and_load_config_redact_invalid_url(self) -> None:
+        """回归复审 P2-1：错误协议导致的连接异常日志与 load_config 报错均绝不泄露 query/path/userinfo。"""
+        import io
+        import logging
+        import tempfile
+        import proxy as proxy_mod
+
+        secret_url = "http://user:topsecret@127.0.0.1:1234/secret_path?token=mock_marker"
+
+        # 1) load_config 校验拒绝非 ws/wss 且报错脱敏
+        with tempfile.TemporaryDirectory() as td:
+            cfg_file = Path(td) / "bad.json"
+            cfg_file.write_text(
+                json.dumps({"channels": [{"name": "bad", "listen_port": 15999, "upstream_url": secret_url}]}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError) as ctx:
+                proxy_mod.load_config(cfg_file)
+            err_msg = str(ctx.exception)
+            self.assertNotIn("mock_marker", err_msg)
+            self.assertNotIn("topsecret", err_msg)
+            self.assertNotIn("secret_path", err_msg)
+
+        # 2) 运行时直接构造非法 scheme 触发 InvalidURI 时，日志与 /healthz 均零泄露
+        buf = io.StringIO()
+        handler = logging.StreamHandler(buf)
+        orig_level = proxy_mod.LOG.level
+        proxy_mod.LOG.setLevel(logging.INFO)
+        proxy_mod.LOG.addHandler(handler)
+        try:
+            px_port = free_port()
+            cfg = ChannelConfig(
+                name="test-bad-scheme",
+                listen_host="127.0.0.1",
+                listen_port=px_port,
+                upstream_url=secret_url,
+                downstream_ping_interval_s=None,
+                upstream_ping_interval_s=None,
+            )
+            app = await self._start_proxy(cfg)
+            async with ws_connect(f"ws://127.0.0.1:{px_port}/ws", compression=None, proxy=None) as client:
+                await asyncio.wait_for(client.wait_closed(), timeout=2.0)
+                self.assertEqual(client.close_code, 1014)
+            logs = buf.getvalue()
+            snap_json = json.dumps(app.health_payload())
+            self.assertIn("InvalidURI", logs)
+            for marker in ("mock_marker", "topsecret", "secret_path"):
+                self.assertNotIn(marker, logs)
+                self.assertNotIn(marker, snap_json)
+        finally:
+            proxy_mod.LOG.removeHandler(handler)
+            proxy_mod.LOG.setLevel(orig_level)
 
 
 if __name__ == "__main__":

@@ -123,7 +123,7 @@ curl -s http://127.0.0.1:15555/healthz | python3 -m json.tool
 ```bash
 pip install "websockets>=15,<18"
 
-# 运行全部 15 项单元测试与异步并发集成压测
+# 运行完整单元测试与异步并发集成压测套件
 python -m unittest discover -s . -p "test_*.py" -v
 
 # 本地直接启动
