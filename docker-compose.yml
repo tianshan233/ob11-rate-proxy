@@ -1,0 +1,28 @@
+services:
+  ob11-rate-proxy:
+    build: .
+    container_name: ob11-rate-proxy
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      TZ: Asia/Shanghai
+      LOG_LEVEL: INFO
+    ports:
+      - "127.0.0.1:15555:15555"
+      - "127.0.0.1:15556:15556"
+    volumes:
+      - ./config.json:/app/config.json:ro
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+    networks:
+      - ob11-proxy-net
+
+networks:
+  ob11-proxy-net:
+    name: ob11-proxy-net
+    driver: bridge

@@ -1,0 +1,82 @@
+{
+  "channels": [
+    {
+      "name": "bot-primary",
+      "listen_host": "0.0.0.0",
+      "listen_port": 15555,
+      "upstream_url": "ws://198.51.100.10:5555/onebot/v11/ws",
+      "base_interval_s": 2.0,
+      "burst_interval_s": 1.5,
+      "burst_enter_queue": 4,
+      "burst_exit_queue": 1,
+      "jitter_s": 0.3,
+      "max_queue_size": 12,
+      "max_est_wait_s": 20.0,
+      "max_age_s": 22.0,
+      "upstream_ping_interval_s": 20.0,
+      "upstream_ping_timeout_s": 20.0,
+      "downstream_ping_interval_s": 20.0,
+      "downstream_ping_timeout_s": 30.0,
+      "priority": {
+        "enabled": true,
+        "high_if_has_image": true,
+        "aging_promote_s": 12.0,
+        "high_keywords": [
+          "有效期为",
+          "二维码有效期",
+          "超时请勿继续",
+          "请使用v/z扫描"
+        ],
+        "low_keywords": [
+          "投币成功！",
+          "使用成功！",
+          "已为您提交投币",
+          "本次已自动忽略",
+          "检测到您已成功取",
+          "退款成功",
+          "已超时，请重新获取"
+        ],
+        "low_regexes": [
+          "^\\s*\\d+(?:\\.\\d+)?\\s*成功\\s*$",
+          "，余\\s*-?\\d",
+          "已给\\s*\\d+\\s*添加了"
+        ]
+      },
+      "coalesce": {
+        "enabled": true,
+        "max_merge_count": 4,
+        "max_merge_chars": 1500,
+        "separator": "\n────────\n",
+        "sender_cache_size": 2000
+      }
+    },
+    {
+      "name": "bot-secondary",
+      "listen_host": "0.0.0.0",
+      "listen_port": 15556,
+      "upstream_url": "ws://198.51.100.20:8080/onebot/v11/ws",
+      "base_interval_s": 2.0,
+      "burst_interval_s": 1.5,
+      "burst_enter_queue": 4,
+      "burst_exit_queue": 1,
+      "jitter_s": 0.3,
+      "max_queue_size": 12,
+      "max_est_wait_s": 20.0,
+      "max_age_s": 22.0,
+      "upstream_ping_interval_s": 20.0,
+      "upstream_ping_timeout_s": 20.0,
+      "downstream_ping_interval_s": 20.0,
+      "downstream_ping_timeout_s": 30.0,
+      "priority": {
+        "enabled": true,
+        "high_if_has_image": true,
+        "aging_promote_s": 12.0
+      },
+      "coalesce": {
+        "enabled": true,
+        "max_merge_count": 4,
+        "max_merge_chars": 1500
+      }
+    }
+  ]
+}
